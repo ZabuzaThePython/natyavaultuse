@@ -35,12 +35,15 @@ export interface MediaItem {
    * - blob:…      session-only upload (too large to persist)
    * - https:…     sample clip shipped with the demo
    * - synth:beats:bpm:cycles  generated talam click track
+   * - youtube:<id>  pasted YouTube link, played in an embedded player
    */
   src: string;
-  storage: "persistent" | "session" | "sample" | "drive";
+  storage: "persistent" | "session" | "sample" | "drive" | "youtube";
   mimeType: string;
   /** Google Drive file id — present for media stored in the user's Drive. */
   driveFileId?: string;
+  /** YouTube video id — present for a pasted link instead of an upload. */
+  youtubeId?: string;
 }
 
 export interface PracticeEntry {

@@ -41,6 +41,7 @@ import { useAuth } from "@/hooks/use-auth";
 import { useViewerIsStaff } from "@/lib/classes";
 import { useStudioName } from "@/lib/studios";
 import { vaultItems, type VaultItem } from "@/lib/vault-shared";
+import { youtubeIdFrom } from "@/lib/youtube";
 import {
   addFolder,
   addMedia,
@@ -117,6 +118,8 @@ interface UploadForm {
   title: string;
   /** Folder id, or ROOT for the vault root. */
   folderId: string;
+  /** A pasted YouTube link, used instead of a file when it is set. */
+  youtube: string;
 }
 
 /** What a Drive file needs to be put on the class shelf. */
@@ -156,6 +159,7 @@ export default function MediaVault() {
   const [form, setForm] = useState<UploadForm>(() => ({
     title: "",
     folderId: ROOT,
+    youtube: "",
   }));
   const [file, setFile] = useState<File | null>(null);
   const [saving, setSaving] = useState(false);
@@ -646,7 +650,7 @@ export default function MediaVault() {
   };
 
   const openUpload = () => {
-    setForm({ title: "", folderId: openFolder ?? ROOT });
+    setForm({ title: "", folderId: openFolder ?? ROOT, youtube: "" });
     setFile(null);
     setUploadError(null);
     setUploadOpen(true);
@@ -742,6 +746,74 @@ export default function MediaVault() {
 
   const handleUpload = async (event: FormEvent) => {
     event.preventDefault();
+
+    // A pasted YouTube link becomes a shelf entry with no file behind it, so it
+    // skips the Drive/browser storage path entirely: the player is embedded.
+    const link = form.youtube.trim();
+    if (link) {
+      const videoId = youtubeIdFrom(link);
+      if (!videoId) {
+        toast.error("That is not a YouTube link — paste the video's address.");
+        return;
+      }
+      const linkTitle = form.title.trim();
+      if (!linkTitle) {
+        toast.error("Give this video a title.");
+        return;
+      }
+
+      setSaving(true);
+      setUploadError(null);
+      try {
+        const mimeType = "video/youtube";
+        const shared = vault.classCode
+          ? await addSharedMedia({
+              code: vault.classCode,
+              kind: "video",
+              title: linkTitle,
+              mimeType,
+              youtubeId: videoId,
+              date: today(),
+            })
+          : null;
+
+        if (shared?.ok) {
+          toast.success(
+            "YouTube video added to the class vault — everyone can play it.",
+          );
+        } else {
+          addMedia({
+            kind: "video",
+            title: linkTitle,
+            folderId: form.folderId === ROOT ? null : form.folderId,
+            performer: currentName,
+            uploadedBy: currentName,
+            date: today(),
+            src: `youtube:${videoId}`,
+            storage: "youtube",
+            mimeType,
+            youtubeId: videoId,
+          });
+          if (shared && !shared.ok) {
+            toast.error(
+              `Added to this device, but not shared with the class — ${shared.error}`,
+            );
+          } else {
+            toast.success("YouTube video added to this device's vault.");
+          }
+        }
+
+        setFile(null);
+        setUploadOpen(false);
+      } catch (error) {
+        const message = error instanceof Error ? error.message.trim() : "";
+        setUploadError(message || "Could not add that link. Try again.");
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
     if (!file) {
       toast.error("Choose a file to upload first.");
       return;
@@ -1497,7 +1569,7 @@ export default function MediaVault() {
       >
         <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle>Upload a file</DialogTitle>
+            <DialogTitle>Add media</DialogTitle>
             <DialogDescription>
               Audios or videos for practice
               {!driveReady
@@ -1530,6 +1602,25 @@ export default function MediaVault() {
               />
             </label>
 
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="media-youtube">or a YouTube link</Label>
+              <Input
+                id="media-youtube"
+                value={form.youtube}
+                onChange={(e) => {
+                  setField("youtube", e.target.value);
+                  setUploadError(null);
+                }}
+                placeholder="https://youtu.be/…"
+                inputMode="url"
+                autoComplete="off"
+              />
+              <p className="text-xs text-muted-foreground">
+                Shared with your class and played inside NatyaVault — nothing
+                is downloaded, so the file stays on YouTube.
+              </p>
+            </div>
+
             <div className="flex flex-col gap-4">
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="media-title">Title</Label>
@@ -1556,6 +1647,8 @@ export default function MediaVault() {
               )}
             </div>
 
+            {/* Where a file lands — a YouTube link has nothing to store. */}
+            {!form.youtube.trim() && (
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
               <HardDrive className="size-3.5 shrink-0" />
               <span className="min-w-0 flex-1">
@@ -1592,6 +1685,7 @@ export default function MediaVault() {
                   </Button>
                 )}
             </div>
+            )}
 
             {uploadError && (
               <p className="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">

@@ -8,6 +8,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useResolvedMediaSrc } from "@/lib/drive-url";
+import { youtubeEmbedUrl, youtubeThumbUrl } from "@/lib/youtube";
 import { cn } from "@/lib/utils";
 import {
   formatClock,
@@ -194,6 +195,7 @@ export function VideoDialog({
           key={item.id}
           src={resolveSrc(item.src)}
           driveFileId={item.driveFileId}
+          youtubeId={item.youtubeId}
           open={open}
           startAt={startAt}
         />
@@ -234,11 +236,14 @@ export function VideoDialog({
 function VideoFrame({
   src: fallbackSrc,
   driveFileId,
+  youtubeId,
   open,
   startAt,
 }: {
   src: string;
   driveFileId?: string;
+  /** Set when the entry is a pasted YouTube link rather than a file. */
+  youtubeId?: string;
   open: boolean;
   startAt: number;
 }) {
@@ -265,6 +270,22 @@ function VideoFrame({
     else el.addEventListener("loadedmetadata", apply, { once: true });
     return () => el.removeEventListener("loadedmetadata", apply);
   }, [open, startAt]);
+
+  // A YouTube entry has no file behind it: YouTube serves the player, so the
+  // clip uses the same frame whether or not Drive is connected.
+  if (youtubeId) {
+    return (
+      <iframe
+        key={youtubeId}
+        src={youtubeEmbedUrl(youtubeId)}
+        title="YouTube video"
+        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+        allowFullScreen
+        referrerPolicy="strict-origin-when-cross-origin"
+        className="aspect-video w-full rounded-lg border-0 bg-black"
+      />
+    );
+  }
 
   if (!src && driveLoading) {
     return (
@@ -320,6 +341,9 @@ export function VideoThumb({
   className?: string;
   iconClassName?: string;
 }) {
+  // A YouTube entry has a real poster frame, so the card shows the video
+  // instead of a gradient tile.
+  const poster = item.youtubeId ? youtubeThumbUrl(item.youtubeId) : null;
   return (
     <div
       className={cn(
@@ -329,6 +353,19 @@ export function VideoThumb({
       )}
     >
       <div className="absolute inset-0 bg-[radial-gradient(circle_at_30%_20%,rgb(255_255_255/0.25),transparent_55%)]" />
+      {poster && (
+        <img
+          src={poster}
+          alt=""
+          aria-hidden="true"
+          loading="lazy"
+          className="absolute inset-0 size-full object-cover"
+          onError={(event) => {
+            // A missing poster should leave the gradient, not a broken image.
+            event.currentTarget.style.display = "none";
+          }}
+        />
+      )}
       <span
         className={cn(
           "relative flex size-12 items-center justify-center rounded-full bg-black/25 text-white ring-1 ring-white/40 backdrop-blur-sm",

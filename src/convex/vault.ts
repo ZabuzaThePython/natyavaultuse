@@ -22,9 +22,11 @@ import { classAccess } from "./studios";
  * showed it, and another phone saw an empty shelf. Rows here are keyed by the
  * class's join code, so every member reads the same list.
  *
- * Only Drive-backed uploads are stored here. A file kept in the browser as a
- * data URL cannot be opened on someone else's device, so listing it class-wide
- * would just be a broken row; those stay local to their uploader.
+ * Only Drive-backed uploads and pasted YouTube links are stored here. A file
+ * kept in the browser as a data URL cannot be opened on someone else's device,
+ * so listing it class-wide would just be a broken row; those stay local to
+ * their uploader. A YouTube row carries its video id rather than a file: the
+ * player is embedded, so there are no bytes to store or delete.
  *
  * Who may do what:
  *  - any member of the class (or staff, who may open every class) may read it;
@@ -87,6 +89,7 @@ export const classMedia = query({
         title: item.title,
         mimeType: item.mimeType,
         driveFileId: item.driveFileId,
+        youtubeId: item.youtubeId,
         uploader: item.uploaderName,
         date: item.date,
         createdAt: item.createdAt,
@@ -99,21 +102,27 @@ export const classMedia = query({
   },
 });
 
-/** Add an upload to the class vault (after its bytes reached Google Drive). */
+/**
+ * Add an upload to the class vault — either after its bytes reached Google
+ * Drive, or as a pasted YouTube link (no bytes at all).
+ */
 export const addShared = mutation({
   args: {
     code: v.string(),
     kind: kindValidator,
     title: v.string(),
     mimeType: v.string(),
-    driveFileId: v.string(),
+    /** The Drive file, for an upload whose bytes are stored. */
+    driveFileId: v.optional(v.string()),
+    /** The video id, for a pasted YouTube link. */
+    youtubeId: v.optional(v.string()),
     date: v.string(),
     /** Which Drive received the bytes — the class archive when connected. */
     owner: v.optional(v.union(v.literal("vault"), v.literal("uploader"))),
   },
   handler: async (
     ctx,
-    { code, kind, title, mimeType, driveFileId, date, owner },
+    { code, kind, title, mimeType, driveFileId, youtubeId, date, owner },
   ): Promise<{ ok: boolean; error: string | null }> => {
     const userId = await getAuthUserId(ctx);
     if (userId === null) return { ok: false, error: "Sign in first." };
@@ -123,15 +132,30 @@ export const addShared = mutation({
       return { ok: false, error: "You're not in this class." };
     }
 
-    const fileId = driveFileId.trim();
-    if (!fileId) return { ok: false, error: "That upload has no file." };
+    const fileId = (driveFileId ?? "").trim();
+    const videoId = (youtubeId ?? "").trim();
 
-    // The same Drive file added twice (a double submit, another tab) is one
-    // shelf item, not two.
-    const existing = await ctx.db
-      .query("vaultMedia")
-      .withIndex("by_drive_file", (q) => q.eq("driveFileId", fileId))
-      .first();
+    // A row is either a Drive file or a YouTube link: with neither there is
+    // nothing to play, and with both it is not clear which one to show.
+    if (!fileId && !videoId) {
+      return { ok: false, error: "That upload has no file." };
+    }
+    if (fileId && videoId) {
+      return { ok: false, error: "That upload has two sources; give it one." };
+    }
+
+    // The same file or link added twice (a double submit, another tab) is one
+    // shelf item, not two. A Drive file id is unique across the deployment; a
+    // video id only repeats within the same class.
+    const existing = fileId
+      ? await ctx.db
+          .query("vaultMedia")
+          .withIndex("by_drive_file", (q) => q.eq("driveFileId", fileId))
+          .first()
+      : ((await ctx.db
+          .query("vaultMedia")
+          .withIndex("by_code", (q) => q.eq("code", row.code))
+          .collect()) || []).find((item) => item.youtubeId === videoId) ?? null;
     if (existing !== null) return { ok: true, error: null };
 
     const cleanTitle = title.trim().replace(/\s+/g, " ").slice(0, MAX_TITLE);
@@ -143,8 +167,9 @@ export const addShared = mutation({
       kind,
       title: cleanTitle,
       mimeType: mimeType.trim() || `${kind}/*`,
-      driveFileId: fileId,
-      owner: owner ?? "uploader",
+      ...(fileId
+        ? { driveFileId: fileId, owner: owner ?? "uploader" }
+        : { youtubeId: videoId }),
       uploaderId: userId,
       uploaderName: me?.name ?? me?.email ?? "dancer",
       date: cleanDate(date),
@@ -233,15 +258,18 @@ export const removeShared = action({
     }
 
     // Best effort: if the Drive grant has expired, the shelf entry still goes
-    // and the file stays in Drive rather than blocking the delete.
-    try {
-      await ctx.runAction(internal.drive.removeForOwner, {
-        fileId: row.driveFileId,
-        uploaderId: row.uploaderId,
-        owner: row.owner ?? "uploader",
-      });
-    } catch {
-      // Ignore — the row is removed below either way.
+    // and the file stays in Drive rather than blocking the delete. A YouTube
+    // row has no bytes anywhere, so there is nothing to delete upstream.
+    if (row.driveFileId) {
+      try {
+        await ctx.runAction(internal.drive.removeForOwner, {
+          fileId: row.driveFileId,
+          uploaderId: row.uploaderId,
+          owner: row.owner ?? "uploader",
+        });
+      } catch {
+        // Ignore — the row is removed below either way.
+      }
     }
 
     await ctx.runMutation(internal.vault.dropRow, { id });

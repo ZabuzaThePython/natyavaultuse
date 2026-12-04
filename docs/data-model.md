@@ -346,7 +346,8 @@ erDiagram
     enum kind "audio, video"
     string title
     string mimeType
-    string driveFileId
+    string driveFileId "optional"
+    string youtubeId "optional"
     enum owner "vault, uploader; optional"
     id uploaderId FK "-> users"
     string uploaderName

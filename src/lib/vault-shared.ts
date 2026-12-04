@@ -23,6 +23,8 @@ export type VaultItem = MediaItem & {
 };
 
 export function toVaultItem(row: SharedMediaRow): VaultItem {
+  // A shared row is a Drive file or a pasted YouTube link, never both.
+  const youtube = row.youtubeId;
   return {
     id: `shared:${row.id}`,
     kind: row.kind,
@@ -31,10 +33,11 @@ export function toVaultItem(row: SharedMediaRow): VaultItem {
     uploadedBy: row.uploader,
     date: row.date,
     createdAt: row.createdAt,
-    src: `drive:${row.driveFileId}`,
-    storage: "drive",
+    src: youtube ? `youtube:${youtube}` : `drive:${row.driveFileId ?? ""}`,
+    storage: youtube ? "youtube" : "drive",
     mimeType: row.mimeType,
-    driveFileId: row.driveFileId,
+    ...(row.driveFileId ? { driveFileId: row.driveFileId } : {}),
+    ...(youtube ? { youtubeId: youtube } : {}),
     sharedId: row.id,
     mine: row.mine,
     canRemove: row.canRemove,
@@ -56,8 +59,12 @@ export function vaultItems(
 ): VaultItem[] {
   const shared = (rows ?? []).map(toVaultItem);
   const byDriveFile = new Map<string, VaultItem>();
+  // Rows with no Drive file — a pasted YouTube link — can never match a local
+  // copy, so they are simply carried over.
+  const unkeyed: VaultItem[] = [];
   for (const item of shared) {
     if (item.driveFileId) byDriveFile.set(item.driveFileId, item);
+    else unkeyed.push(item);
   }
 
   const merged: VaultItem[] = [];
@@ -79,5 +86,5 @@ export function vaultItems(
     });
   }
 
-  return [...merged, ...byDriveFile.values()];
+  return [...merged, ...unkeyed, ...byDriveFile.values()];
 }

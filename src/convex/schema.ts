@@ -292,8 +292,17 @@ const schema = defineSchema(
       kind: v.union(v.literal("audio"), v.literal("video")),
       title: v.string(),
       mimeType: v.string(),
-      /** Google Drive file id — playback resolves a URL on demand. */
-      driveFileId: v.string(),
+      /**
+       * Google Drive file id — playback resolves a URL on demand. Absent for a
+       * row that is a pasted YouTube link instead of an uploaded file.
+       */
+      driveFileId: v.optional(v.string()),
+      /**
+       * YouTube video id, for a link someone pasted rather than a file they
+       * uploaded. There are no bytes to keep or delete, so such a row has no
+       * `driveFileId`.
+       */
+      youtubeId: v.optional(v.string()),
       /**
        * Which Drive holds the bytes: the class archive ("vault") or the
        * uploader's own Drive ("uploader", and the default for uploads from
