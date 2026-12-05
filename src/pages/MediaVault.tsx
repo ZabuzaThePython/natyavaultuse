@@ -111,13 +111,23 @@ const ROOT = "__root__";
 
 const today = () => new Date().toISOString().slice(0, 10);
 
-const VIDEO_EXT = /\.(mp4|mov|webm|mkv|avi|m4v|ogv)$/i;
+/**
+ * Audio or video, decided from the uploaded file itself.
+ *
+ * Null for anything else: a photo or a document has no player in the vault, and
+ * the old "anything unknown is audio" fallback is what filed three HEIC photos
+ * as tracks that could never play.
+ */
+function detectKind(file: File): MediaKind | null {
+  return driveKind(file.type, file.name);
+}
 
-/** Audio or video, decided from the uploaded file itself. */
-function detectKind(file: File): MediaKind {
-  if (file.type.startsWith("video")) return "video";
-  if (file.type.startsWith("audio")) return "audio";
-  return VIDEO_EXT.test(file.name) ? "video" : "audio";
+/** Tacked onto an import message when photos or documents were passed over. */
+function skippedPhrase(count: number): string {
+  if (count === 0) return "";
+  return ` ${count} photo${count === 1 ? "" : "s"} or document${
+    count === 1 ? " was" : "s were"
+  } skipped — the vault holds audio and video only.`;
 }
 
 interface UploadForm {
@@ -400,20 +410,30 @@ export default function MediaVault() {
     void loadDriveFolder(crumb.id, driveTrail.slice(0, index + 1));
   };
 
+  /**
+   * One Drive file as a vault row, or null when it is neither audio nor video.
+   *
+   * Photos and documents have no player here, and guessing "audio" for them is
+   * what filed three HEIC photos as tracks that could never play.
+   */
   const toImportFile = (
     file: DriveBrowseFile | DriveSubtreeFile,
     folderKey: string | null,
-  ): DriveImportFile => ({
-    title: file.name.replace(/\.[^.]+$/, "") || file.name,
-    kind: driveKind(file.mimeType, file.name),
-    mimeType: file.mimeType,
-    size: file.size,
-    driveFileId: file.fileId,
-    folderKey,
-    performer: currentName,
-    uploadedBy: currentName,
-    date: today(),
-  });
+  ): DriveImportFile | null => {
+    const kind = driveKind(file.mimeType, file.name);
+    if (!kind) return null;
+    return {
+      title: file.name.replace(/\.[^.]+$/, "") || file.name,
+      kind,
+      mimeType: file.mimeType,
+      size: file.size,
+      driveFileId: file.fileId,
+      folderKey,
+      performer: currentName,
+      uploadedBy: currentName,
+      date: today(),
+    };
+  };
 
   /**
    * Put Drive imports on the class shelf as well.
@@ -590,7 +610,14 @@ export default function MediaVault() {
       (file) => !importedDriveIds.has(file.fileId),
     );
     const files: DriveImportFile[] = [];
+    let skipped = 0;
     for (const [index, file] of pending.entries()) {
+      // A photo or a document is not vault media: importing it would create a
+      // row nothing can play.
+      if (!driveKind(file.mimeType, file.name)) {
+        skipped += 1;
+        continue;
+      }
       const repaired = await repairDriveVideo(file, (message, fraction) =>
         setDriveJob({
           name: file.name,
@@ -600,28 +627,27 @@ export default function MediaVault() {
           total: pending.length,
         }),
       );
-      files.push(
-        toImportFile(
-          {
-            ...file,
-            fileId: repaired.driveFileId,
-            name: repaired.name,
-            mimeType: repaired.mimeType,
-            size: repaired.size,
-          },
-          file.parentId === null ? null : (keyOf.get(file.parentId) ?? null),
-        ),
+      const entry = toImportFile(
+        {
+          ...file,
+          fileId: repaired.driveFileId,
+          name: repaired.name,
+          mimeType: repaired.mimeType,
+          size: repaired.size,
+        },
+        file.parentId === null ? null : (keyOf.get(file.parentId) ?? null),
       );
+      if (entry) files.push(entry);
     }
     setDriveJob(null);
-    return { folders, files };
+    return { folders, files, skipped };
   };
 
   /** Add a whole Drive folder — subfolders and files — to the vault. */
   const handleAddDriveFolder = async (folder: DriveBrowseFolder) => {
     setBusyDriveFolder(folder.id);
     try {
-      const { folders, files } = await buildSubtreePayload(folder.id);
+      const { folders, files, skipped } = await buildSubtreePayload(folder.id);
       const result = importFromDrive(folders, files, openFolder);
       const sharedCount = await shareImported(files);
       toast.success(
@@ -629,7 +655,7 @@ export default function MediaVault() {
           result.media === 1 ? "" : "s"
         } in ${result.folders} folder${result.folders === 1 ? "" : "s"}.${
           sharedCount > 0 ? " Their files are on the class shelf too." : ""
-        }`,
+        }${skippedPhrase(skipped)}`,
       );
     } catch (error) {
       console.error("Drive folder import failed:", error);
@@ -646,23 +672,29 @@ export default function MediaVault() {
   };
 
   const handleAddDriveFile = async (file: DriveBrowseFile) => {
+    if (!driveKind(file.mimeType, file.name)) {
+      toast.error(
+        `“${file.name}” is a photo or a document. The vault holds audio and video only.`,
+      );
+      return;
+    }
     setDriveJob({ name: file.name, message: "Checking the video…", fraction: null });
     try {
       const repaired = await repairDriveVideo(file, (message, fraction) =>
         setDriveJob({ name: file.name, message, fraction }),
       );
-      const imported = [
-        toImportFile(
-          {
-            ...file,
-            fileId: repaired.driveFileId,
-            name: repaired.name,
-            mimeType: repaired.mimeType,
-            size: repaired.size,
-          },
-          null,
-        ),
-      ];
+      const entry = toImportFile(
+        {
+          ...file,
+          fileId: repaired.driveFileId,
+          name: repaired.name,
+          mimeType: repaired.mimeType,
+          size: repaired.size,
+        },
+        null,
+      );
+      if (!entry) return;
+      const imported = [entry];
       importFromDrive([], imported, openFolder);
       const sharedCount = await shareImported(imported);
       toast.success(
@@ -689,12 +721,18 @@ export default function MediaVault() {
     try {
       const folders: DriveImportFolder[] = [];
       const files: DriveImportFile[] = [];
+      let skipped = 0;
       for (const folder of foldersAtLevel) {
         const payload = await buildSubtreePayload(folder.id);
         folders.push(...payload.folders);
         files.push(...payload.files);
+        skipped += payload.skipped;
       }
       for (const [index, file] of filesAtLevel.entries()) {
+        if (!driveKind(file.mimeType, file.name)) {
+          skipped += 1;
+          continue;
+        }
         const repaired = await repairDriveVideo(file, (message, fraction) =>
           setDriveJob({
             name: file.name,
@@ -704,18 +742,17 @@ export default function MediaVault() {
             total: filesAtLevel.length,
           }),
         );
-        files.push(
-          toImportFile(
-            {
-              ...file,
-              fileId: repaired.driveFileId,
-              name: repaired.name,
-              mimeType: repaired.mimeType,
-              size: repaired.size,
-            },
-            null,
-          ),
+        const entry = toImportFile(
+          {
+            ...file,
+            fileId: repaired.driveFileId,
+            name: repaired.name,
+            mimeType: repaired.mimeType,
+            size: repaired.size,
+          },
+          null,
         );
+        if (entry) files.push(entry);
       }
       setDriveJob(null);
       const result = importFromDrive(folders, files, openFolder);
@@ -725,7 +762,7 @@ export default function MediaVault() {
           result.folders
         } folder${result.folders === 1 ? "" : "s"} from Google Drive.${
           sharedCount > 0 ? " Their files are on the class shelf too." : ""
-        }`,
+        }${skippedPhrase(skipped)}`,
       );
       setDrivePickerOpen(false);
     } catch (error) {
@@ -1086,6 +1123,14 @@ export default function MediaVault() {
       return;
     }
 
+    const kind = detectKind(file);
+    if (!kind) {
+      setUploadError(
+        "That is a photo or a document. The vault holds audio and video only.",
+      );
+      return;
+    }
+
     setSaving(true);
     setUploadError(null);
     setLinkProgress({ message: "Checking the video…", fraction: null });
@@ -1102,7 +1147,7 @@ export default function MediaVault() {
       await publishUpload(
         prepared.file,
         form.title.trim(),
-        detectKind(prepared.file),
+        detectKind(prepared.file) ?? kind,
       );
       setUploadOpen(false);
     } catch (error) {

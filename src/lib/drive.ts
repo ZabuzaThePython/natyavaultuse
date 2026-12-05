@@ -55,18 +55,25 @@ export type DriveSubtreeFolder = DriveSubtree["folders"][number];
 export type DriveSubtreeFile = DriveSubtree["files"][number];
 
 const VIDEO_EXT = /\.(mp4|mov|webm|mkv|avi|m4v|ogv)$/i;
+const AUDIO_EXT = /\.(mp3|wav|m4a|aac|ogg|oga|flac|opus|wma|aiff?|caf)$/i;
 
 /**
- * Whether a Drive file is audio or video, from its mime type (Drive can return
- * a generic `application/octet-stream`, so the file name is the fallback).
+ * Whether a file is audio or video, from its mime type (Drive can return a
+ * generic `application/octet-stream`, so the file name is the fallback).
+ *
+ * Null for everything else. Falling back to "audio" for anything unknown is
+ * what filed three HEIC "Positions" photos as tracks: they showed in the audio
+ * list and could never play. A photo or a document belongs to neither kind.
  */
 export function driveKind(
   mimeType: string,
   name: string,
-): "audio" | "video" {
+): "audio" | "video" | null {
   if (mimeType.startsWith("video")) return "video";
   if (mimeType.startsWith("audio")) return "audio";
-  return VIDEO_EXT.test(name) ? "video" : "audio";
+  if (VIDEO_EXT.test(name)) return "video";
+  if (AUDIO_EXT.test(name)) return "audio";
+  return null;
 }
 
 /**
