@@ -39,7 +39,11 @@ import {
 } from "@/lib/drive";
 import { useAuth } from "@/hooks/use-auth";
 import { useViewerIsStaff } from "@/lib/classes";
-import { linkToMovFile } from "@/lib/link-video";
+import {
+  linkToMovFile,
+  MAX_LINK_BYTES,
+  playableVideoFile,
+} from "@/lib/link-video";
 import { useStudioName } from "@/lib/studios";
 import { vaultItems, type VaultItem } from "@/lib/vault-shared";
 import { youtubeIdFrom } from "@/lib/youtube";
@@ -171,7 +175,7 @@ export default function MediaVault() {
   const [saving, setSaving] = useState(false);
   /** Why the last upload attempt was refused, shown inside the dialog. */
   const [uploadError, setUploadError] = useState<string | null>(null);
-  /** How far a pasted link has got: reading, converting, or saving. */
+  /** How far adding a video has got: reading, converting, or saving. */
   const [linkProgress, setLinkProgress] = useState<{
     message: string;
     fraction: number | null;
@@ -208,6 +212,14 @@ export default function MediaVault() {
   const [loadingDrive, setLoadingDrive] = useState(false);
   // The Drive folder id currently being imported (whole folder + subfolders).
   const [busyDriveFolder, setBusyDriveFolder] = useState<string | null>(null);
+  /** What a Drive import is doing — shown while it re-saves a video. */
+  const [driveJob, setDriveJob] = useState<{
+    name: string;
+    message: string;
+    fraction: number | null;
+    position?: number;
+    total?: number;
+  } | null>(null);
 
   // ------------------------------------------------------------ google drive
   const navigate = useNavigate();
@@ -222,6 +234,7 @@ export default function MediaVault() {
   const disconnectDrive = useAction(api.drive.disconnect);
   const browseDrive = useAction(api.drive.browse);
   const listDriveSubtree = useAction(api.drive.listSubtree);
+  const resolveDriveFile = useAction(api.drive.fileUrl);
   // The class archive: one Drive that every upload lands in. Falls back to the
   // caller's own Drive when the admin has not connected it yet.
   const vaultDrive = driveStatus?.vaultConnected === true;
@@ -495,6 +508,68 @@ export default function MediaVault() {
     );
   }, [currentName, shareImported, sharedMedia, vault.classCode, vault.media]);
 
+  /**
+   * Re-save a Drive video in a format every browser plays.
+   *
+   * An import only records a Drive file id, so the bytes stay where they are —
+   * which means a phone's HEVC `.mov` keeps failing in Chrome. Reading it,
+   * converting it here, and keeping the converted copy in the class archive is
+   * the only way to fix that. Anything already fine, too big to convert, or
+   * unreadable is left exactly as it was.
+   */
+  const repairDriveVideo = async (
+    file: DriveBrowseFile | DriveSubtreeFile,
+    report: (message: string, fraction: number | null) => void,
+  ) => {
+    const unchanged = {
+      driveFileId: file.fileId,
+      name: file.name,
+      mimeType: file.mimeType,
+      size: file.size,
+      converted: false,
+    };
+    if (driveKind(file.mimeType, file.name) !== "video") return unchanged;
+    // No point downloading something the converter would refuse anyway.
+    if (file.size > MAX_LINK_BYTES) return unchanged;
+
+    try {
+      const resolved = await resolveDriveFile({ fileId: file.fileId });
+      if (!resolved?.url) return unchanged;
+      report(`Reading “${file.name}”…`, null);
+      const response = await fetch(resolved.url);
+      if (!response.ok) return unchanged;
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const prepared = await playableVideoFile(
+        new File([bytes], file.name, { type: file.mimeType || "video/mp4" }),
+        report,
+      );
+      if (!prepared.converted) return unchanged;
+
+      // The original stays in Drive untouched; the playable copy lands in the
+      // class archive when it is connected, so every member can play it.
+      const stored = await uploadFileToDrive(
+        prepared.file,
+        prepared.file.name,
+        {
+          startUpload: startDriveUpload,
+          finishUpload: finishDriveUpload,
+          cancelUpload: cancelDriveUpload,
+        },
+        classUpload ? vault.classCode : null,
+      );
+      return {
+        driveFileId: stored.fileId,
+        name: prepared.file.name,
+        mimeType: "video/quicktime",
+        size: prepared.file.size,
+        converted: true,
+      };
+    } catch (error) {
+      console.error("Drive video conversion failed:", error);
+      return unchanged;
+    }
+  };
+
   /** Vault import payload for a Drive folder and everything inside it (deep). */
   const buildSubtreePayload = async (rootId: string) => {
     const subtree = await listDriveSubtree({ folderId: rootId });
@@ -511,14 +586,34 @@ export default function MediaVault() {
             : (keyOf.get(folder.parentId) ?? null),
       };
     });
-    const files: DriveImportFile[] = subtree.files
-      .filter((file) => !importedDriveIds.has(file.fileId))
-      .map((file) =>
+    const pending = subtree.files.filter(
+      (file) => !importedDriveIds.has(file.fileId),
+    );
+    const files: DriveImportFile[] = [];
+    for (const [index, file] of pending.entries()) {
+      const repaired = await repairDriveVideo(file, (message, fraction) =>
+        setDriveJob({
+          name: file.name,
+          message,
+          fraction,
+          position: index + 1,
+          total: pending.length,
+        }),
+      );
+      files.push(
         toImportFile(
-          file,
+          {
+            ...file,
+            fileId: repaired.driveFileId,
+            name: repaired.name,
+            mimeType: repaired.mimeType,
+            size: repaired.size,
+          },
           file.parentId === null ? null : (keyOf.get(file.parentId) ?? null),
         ),
       );
+    }
+    setDriveJob(null);
     return { folders, files };
   };
 
@@ -545,18 +640,39 @@ export default function MediaVault() {
       );
     } finally {
       setBusyDriveFolder(null);
+      // A failed import must not leave the progress line stuck on screen.
+      setDriveJob(null);
     }
   };
 
   const handleAddDriveFile = async (file: DriveBrowseFile) => {
-    const imported = [toImportFile(file, null)];
-    importFromDrive([], imported, openFolder);
-    const sharedCount = await shareImported(imported);
-    toast.success(
-      `Added “${file.name}” to the vault${
-        sharedCount > 0 ? " — everyone in your class can play it" : ""
-      }.`,
-    );
+    setDriveJob({ name: file.name, message: "Checking the video…", fraction: null });
+    try {
+      const repaired = await repairDriveVideo(file, (message, fraction) =>
+        setDriveJob({ name: file.name, message, fraction }),
+      );
+      const imported = [
+        toImportFile(
+          {
+            ...file,
+            fileId: repaired.driveFileId,
+            name: repaired.name,
+            mimeType: repaired.mimeType,
+            size: repaired.size,
+          },
+          null,
+        ),
+      ];
+      importFromDrive([], imported, openFolder);
+      const sharedCount = await shareImported(imported);
+      toast.success(
+        `Added “${repaired.name}” to the vault${
+          sharedCount > 0 ? " — everyone in your class can play it" : ""
+        }.${repaired.converted ? " Re-saved as a playable .mov." : ""}`,
+      );
+    } finally {
+      setDriveJob(null);
+    }
   };
 
   /** Add every folder and file shown at the current Drive level. */
@@ -578,7 +694,30 @@ export default function MediaVault() {
         folders.push(...payload.folders);
         files.push(...payload.files);
       }
-      for (const file of filesAtLevel) files.push(toImportFile(file, null));
+      for (const [index, file] of filesAtLevel.entries()) {
+        const repaired = await repairDriveVideo(file, (message, fraction) =>
+          setDriveJob({
+            name: file.name,
+            message,
+            fraction,
+            position: index + 1,
+            total: filesAtLevel.length,
+          }),
+        );
+        files.push(
+          toImportFile(
+            {
+              ...file,
+              fileId: repaired.driveFileId,
+              name: repaired.name,
+              mimeType: repaired.mimeType,
+              size: repaired.size,
+            },
+            null,
+          ),
+        );
+      }
+      setDriveJob(null);
       const result = importFromDrive(folders, files, openFolder);
       const sharedCount = await shareImported(files);
       toast.success(
@@ -598,6 +737,7 @@ export default function MediaVault() {
       );
     } finally {
       setLoadingDrive(false);
+      setDriveJob(null);
     }
   };
 
@@ -948,8 +1088,22 @@ export default function MediaVault() {
 
     setSaving(true);
     setUploadError(null);
+    setLinkProgress({ message: "Checking the video…", fraction: null });
     try {
-      await publishUpload(file, form.title.trim(), detectKind(file));
+      // Every video is re-saved so it plays in every browser — a phone's .mov
+      // is exactly what Chrome refuses to decode. A clip that cannot be
+      // converted is still stored, with a warning that it may not play.
+      const prepared = await playableVideoFile(file, (message, fraction) =>
+        setLinkProgress({ message, fraction }),
+      );
+      if (prepared.warning) {
+        toast.warning(prepared.warning, { duration: 10000 });
+      }
+      await publishUpload(
+        prepared.file,
+        form.title.trim(),
+        detectKind(prepared.file),
+      );
       setUploadOpen(false);
     } catch (error) {
       // Keep the dialog open with the file still chosen, so a connected Drive
@@ -961,6 +1115,7 @@ export default function MediaVault() {
       );
     } finally {
       setSaving(false);
+      setLinkProgress(null);
     }
   };
 
@@ -2083,6 +2238,24 @@ export default function MediaVault() {
               </ul>
             )}
           </div>
+
+          {driveJob && (
+            <div className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-muted/40 px-3 py-2">
+              <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                <Loader2 className="size-3.5 shrink-0 animate-spin" />
+                <span className="min-w-0 flex-1">
+                  {driveJob.position && driveJob.total
+                    ? `(${driveJob.position}/${driveJob.total}) ${driveJob.message}`
+                    : driveJob.message}
+                </span>
+                {driveJob.fraction !== null && (
+                  <span className="shrink-0 tabular-nums">
+                    {Math.round(driveJob.fraction * 100)}%
+                  </span>
+                )}
+              </p>
+            </div>
+          )}
 
           <DialogFooter className="gap-2 sm:justify-between">
             <div className="flex items-center gap-1">

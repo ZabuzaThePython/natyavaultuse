@@ -375,6 +375,32 @@ async function remuxToMov(
   }
 }
 
+/** Wrap converted bytes as a `.mov` file with the given name. */
+async function bytesToMovFile(
+  bytes: Uint8Array,
+  extension: string,
+  name: string,
+  report: LinkReport,
+): Promise<File> {
+  report("Converting to QuickTime .mov…", null);
+  const mov = await remuxToMov(bytes, `source${extension}`, report);
+  return new File([mov], `${safeName(name)}.mov`, {
+    type: "video/quicktime",
+    lastModified: Date.now(),
+  });
+}
+
+/** "IMG_5773.mov" → "IMG_5773". */
+function baseName(name: string): string {
+  return name.replace(/\.[^.]+$/, "") || name;
+}
+
+/** The extension on a file name, so ffmpeg can sniff the container. */
+function extensionOf(name: string): string {
+  const match = /\.([A-Za-z0-9]+)$/.exec(name);
+  return match ? `.${match[1].toLowerCase()}` : "";
+}
+
 /**
  * Read a link and return the video as a `.mov` file, ready to store.
  *
@@ -387,10 +413,74 @@ export async function linkToMovFile(
   report: LinkReport,
 ): Promise<File> {
   const { bytes, extension } = await fetchBytes(link, report);
-  report("Converting to QuickTime .mov…", null);
-  const mov = await remuxToMov(bytes, `source${extension}`, report);
-  return new File([mov], `${safeName(title)}.mov`, {
-    type: "video/quicktime",
-    lastModified: Date.now(),
-  });
+  return bytesToMovFile(bytes, extension, title, report);
+}
+
+/** What happened when a video was made safe to play. */
+export interface PlayableResult {
+  /** What to store: a converted `.mov`, or the original when it could not be. */
+  file: File;
+  /** True when the file was converted, so its name and type changed. */
+  converted: boolean;
+  /**
+   * Why the original was kept, for a clip that will not play in every browser.
+   * Null when it was converted, or was not a video at all.
+   */
+  warning: string | null;
+}
+
+/**
+ * Re-save a chosen or imported video so it plays in every browser.
+ *
+ * This is the same conversion a pasted link gets: H.264 video, AAC audio, and
+ * the index moved to the front of the file. It runs on anything picked with
+ * "Choose a file" and on anything brought in from Google Drive, because a
+ * phone's `.mov` is exactly the file that refuses to play in Chrome.
+ *
+ * A file that cannot be converted is handed back untouched with the reason:
+ * refusing the whole upload would be worse than storing it as it is.
+ */
+export async function playableVideoFile(
+  input: File,
+  report: LinkReport,
+): Promise<PlayableResult> {
+  // Audio (and anything else) is left alone — this is about video that will
+  // not decode, not about re-encoding the whole vault.
+  if (!input.type.startsWith("video/") && !VIDEO_EXT.test(input.name)) {
+    return { file: input, converted: false, warning: null };
+  }
+
+  if (input.size > MAX_LINK_BYTES) {
+    return {
+      file: input,
+      converted: false,
+      warning: `“${input.name}” is ${sizeLabel(
+        input.size,
+      )}, over the ${sizeLabel(
+        MAX_LINK_BYTES,
+      )} a browser can convert, so it is stored as it is — it may not play in Chrome or Edge.`,
+    };
+  }
+
+  try {
+    const bytes = new Uint8Array(await input.arrayBuffer());
+    const mov = await bytesToMovFile(
+      bytes,
+      extensionOf(input.name),
+      baseName(input.name),
+      report,
+    );
+    return { file: mov, converted: true, warning: null };
+  } catch (error) {
+    const reason = (error instanceof Error ? error.message : String(error ?? ""))
+      .trim()
+      .slice(0, 140);
+    return {
+      file: input,
+      converted: false,
+      warning: `“${input.name}” could not be converted${
+        reason ? ` (${reason})` : ""
+      }, so it is stored as it is — it may not play in Chrome or Edge.`,
+    };
+  }
 }
