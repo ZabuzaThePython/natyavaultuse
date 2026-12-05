@@ -39,6 +39,7 @@ import {
 } from "@/lib/drive";
 import { useAuth } from "@/hooks/use-auth";
 import { useViewerIsStaff } from "@/lib/classes";
+import { linkToMovFile } from "@/lib/link-video";
 import { useStudioName } from "@/lib/studios";
 import { vaultItems, type VaultItem } from "@/lib/vault-shared";
 import { youtubeIdFrom } from "@/lib/youtube";
@@ -76,6 +77,7 @@ import {
   GripVertical,
   HardDrive,
   Link as LinkIcon,
+  Loader2,
   Music2,
   Pencil,
   Plus,
@@ -118,8 +120,12 @@ interface UploadForm {
   title: string;
   /** Folder id, or ROOT for the vault root. */
   folderId: string;
-  /** A pasted YouTube link, used instead of a file when it is set. */
-  youtube: string;
+  /**
+   * A pasted link, used instead of a file when it is set: a YouTube address
+   * plays in the embedded player, and a link to a real video file is
+   * downloaded and saved as a .mov (see lib/link-video).
+   */
+  link: string;
 }
 
 /** What a Drive file needs to be put on the class shelf. */
@@ -159,12 +165,17 @@ export default function MediaVault() {
   const [form, setForm] = useState<UploadForm>(() => ({
     title: "",
     folderId: ROOT,
-    youtube: "",
+    link: "",
   }));
   const [file, setFile] = useState<File | null>(null);
   const [saving, setSaving] = useState(false);
   /** Why the last upload attempt was refused, shown inside the dialog. */
   const [uploadError, setUploadError] = useState<string | null>(null);
+  /** How far a pasted link has got: reading, converting, or saving. */
+  const [linkProgress, setLinkProgress] = useState<{
+    message: string;
+    fraction: number | null;
+  } | null>(null);
 
   const [folderDialog, setFolderDialog] = useState<{
     mode: "create" | "rename";
@@ -650,9 +661,10 @@ export default function MediaVault() {
   };
 
   const openUpload = () => {
-    setForm({ title: "", folderId: openFolder ?? ROOT, youtube: "" });
+    setForm({ title: "", folderId: openFolder ?? ROOT, link: "" });
     setFile(null);
     setUploadError(null);
+    setLinkProgress(null);
     setUploadOpen(true);
   };
 
@@ -744,16 +756,127 @@ export default function MediaVault() {
     return await storeFile(file);
   };
 
+  /**
+   * Store an upload and put it on the shelf.
+   *
+   * A connected Drive takes the file — the class vault when there is one, so
+   * every member sees it — and only a browser that cannot reach Drive keeps
+   * its own copy. Shared by a chosen file and a converted link, which is an
+   * ordinary file by the time it arrives here.
+   */
+  const publishUpload = async (
+    chosen: File,
+    title: string,
+    kind: MediaKind,
+  ) => {
+    const mimeType =
+      chosen.type || (kind === "audio" ? "audio/*" : "video/*");
+
+    // Every account stores in its own Drive when connected; the helper falls
+    // back to this browser only when the file fits there.
+    const stored = await storeUpload(chosen, chosen.name || title);
+
+    // A Drive upload belongs to the class shelf, so every member sees it.
+    // Only that shared row is written — adding a local copy as well would
+    // show the uploader the same clip twice.
+    const shared =
+      stored.storage === "drive" && stored.driveFileId && vault.classCode
+        ? await addSharedMedia({
+            code: vault.classCode,
+            kind,
+            title,
+            mimeType,
+            driveFileId: stored.driveFileId,
+            date: today(),
+            owner: stored.target ?? "uploader",
+          })
+        : null;
+
+    if (shared?.ok) {
+      toast.success(
+        `${kind === "audio" ? "Track" : "Clip"} added to the class vault — everyone can play it.`,
+      );
+      return;
+    }
+
+    addMedia({
+      kind,
+      title,
+      folderId: form.folderId === ROOT ? null : form.folderId,
+      // Username identifies the account throughout the app (logs, folders,
+      // leaderboard), so use the whole account name here too.
+      performer: currentName,
+      uploadedBy: currentName,
+      date: today(),
+      src: stored.src,
+      storage: stored.storage,
+      mimeType,
+      ...(stored.driveFileId ? { driveFileId: stored.driveFileId } : {}),
+    });
+
+    if (shared && !shared.ok) {
+      toast.error(
+        `Saved to your Drive, but not shared with the class — ${shared.error}`,
+      );
+    } else if (stored.storage === "drive") {
+      toast.success(
+        `${kind === "audio" ? "Track" : "Clip"} saved to your Google Drive. Join a class to share uploads with everyone.`,
+      );
+    } else if (stored.storage === "session") {
+      toast.info(
+        "Large file kept for this session only — smaller files persist after refresh.",
+      );
+    } else {
+      toast.success(
+        `${kind === "audio" ? "Track" : "Clip"} added to this device's vault.`,
+      );
+    }
+  };
+
+  /**
+   * Turn a link to a video file into a .mov on the shelf.
+   *
+   * The download and the QuickTime conversion run in this browser, so what
+   * reaches Drive is an ordinary file — playable, downloadable and deletable
+   * exactly like a chosen upload.
+   */
+  const addLinkedFile = async (link: string) => {
+    const title = form.title.trim();
+    if (!title) {
+      toast.error("Give this video a title.");
+      return;
+    }
+
+    setSaving(true);
+    setUploadError(null);
+    setLinkProgress({ message: "Reading the video…", fraction: null });
+    try {
+      const mov = await linkToMovFile(link, title, (message, fraction) =>
+        setLinkProgress({ message, fraction }),
+      );
+      await publishUpload(mov, title, "video");
+      setUploadOpen(false);
+    } catch (error) {
+      const message = error instanceof Error ? error.message.trim() : "";
+      setUploadError(message || "Could not convert that link. Try another one.");
+    } finally {
+      setSaving(false);
+      setLinkProgress(null);
+    }
+  };
+
   const handleUpload = async (event: FormEvent) => {
     event.preventDefault();
 
     // A pasted YouTube link becomes a shelf entry with no file behind it, so it
     // skips the Drive/browser storage path entirely: the player is embedded.
-    const link = form.youtube.trim();
+    // Any other link has to point at a real video file, which is downloaded
+    // and converted to .mov before being stored like any upload.
+    const link = form.link.trim();
     if (link) {
       const videoId = youtubeIdFrom(link);
       if (!videoId) {
-        toast.error("That is not a YouTube link — paste the video's address.");
+        await addLinkedFile(link);
         return;
       }
       const linkTitle = form.title.trim();
@@ -826,69 +949,7 @@ export default function MediaVault() {
     setSaving(true);
     setUploadError(null);
     try {
-      const kind = detectKind(file);
-      const mimeType =
-        file.type || (kind === "audio" ? "audio/*" : "video/*");
-
-      // Every account stores in its own Drive when connected; the helper falls
-      // back to this browser only when the file fits there.
-      const stored = await storeUpload(file, file.name || form.title.trim());
-      const title = form.title.trim();
-
-      // A Drive upload belongs to the class shelf, so every member sees it.
-      // Only that shared row is written — adding a local copy as well would
-      // show the uploader the same clip twice.
-      const shared =
-        stored.storage === "drive" && stored.driveFileId && vault.classCode
-          ? await addSharedMedia({
-              code: vault.classCode,
-              kind,
-              title,
-              mimeType,
-              driveFileId: stored.driveFileId,
-              date: today(),
-              owner: stored.target ?? "uploader",
-            })
-          : null;
-
-      if (shared?.ok) {
-        toast.success(
-          `${kind === "audio" ? "Track" : "Clip"} added to the class vault — everyone can play it.`,
-        );
-      } else {
-        addMedia({
-          kind,
-          title,
-          folderId: form.folderId === ROOT ? null : form.folderId,
-          // Username identifies the account throughout the app (logs, folders,
-          // leaderboard), so use the whole account name here too.
-          performer: currentName,
-          uploadedBy: currentName,
-          date: today(),
-          src: stored.src,
-          storage: stored.storage,
-          mimeType,
-          ...(stored.driveFileId ? { driveFileId: stored.driveFileId } : {}),
-        });
-
-        if (shared && !shared.ok) {
-          toast.error(
-            `Saved to your Drive, but not shared with the class — ${shared.error}`,
-          );
-        } else if (stored.storage === "drive") {
-          toast.success(
-            `${kind === "audio" ? "Track" : "Clip"} saved to your Google Drive. Join a class to share uploads with everyone.`,
-          );
-        } else if (stored.storage === "session") {
-          toast.info(
-            "Large file kept for this session only — smaller files persist after refresh.",
-          );
-        } else {
-          toast.success(
-            `${kind === "audio" ? "Track" : "Clip"} added to this device's vault.`,
-          );
-        }
-      }
+      await publishUpload(file, form.title.trim(), detectKind(file));
       setUploadOpen(false);
     } catch (error) {
       // Keep the dialog open with the file still chosen, so a connected Drive
@@ -1603,21 +1664,23 @@ export default function MediaVault() {
             </label>
 
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="media-youtube">or a YouTube link</Label>
+              <Label htmlFor="media-link">or a link</Label>
               <Input
-                id="media-youtube"
-                value={form.youtube}
+                id="media-link"
+                value={form.link}
                 onChange={(e) => {
-                  setField("youtube", e.target.value);
+                  setField("link", e.target.value);
                   setUploadError(null);
                 }}
-                placeholder="https://youtu.be/…"
+                placeholder="https://youtu.be/… or https://…/clip.mp4"
                 inputMode="url"
                 autoComplete="off"
               />
               <p className="text-xs text-muted-foreground">
-                Shared with your class and played inside NatyaVault — nothing
-                is downloaded, so the file stays on YouTube.
+                A YouTube link is played inside NatyaVault — nothing is
+                downloaded. A link that points straight at a video file is
+                downloaded and saved as a QuickTime{" "}
+                <span className="font-medium">.mov</span>.
               </p>
             </div>
 
@@ -1648,7 +1711,7 @@ export default function MediaVault() {
             </div>
 
             {/* Where a file lands — a YouTube link has nothing to store. */}
-            {!form.youtube.trim() && (
+            {!youtubeIdFrom(form.link.trim()) && (
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
               <HardDrive className="size-3.5 shrink-0" />
               <span className="min-w-0 flex-1">
@@ -1685,6 +1748,30 @@ export default function MediaVault() {
                   </Button>
                 )}
             </div>
+            )}
+
+            {linkProgress && (
+              <div className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-muted/40 px-3 py-2">
+                <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                  <Loader2 className="size-3.5 shrink-0 animate-spin" />
+                  <span className="min-w-0 flex-1">{linkProgress.message}</span>
+                  {linkProgress.fraction !== null && (
+                    <span className="shrink-0 tabular-nums">
+                      {Math.round(linkProgress.fraction * 100)}%
+                    </span>
+                  )}
+                </p>
+                {linkProgress.fraction !== null && (
+                  <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+                    <div
+                      className="h-full rounded-full bg-primary transition-[width]"
+                      style={{
+                        width: `${Math.round(linkProgress.fraction * 100)}%`,
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
             )}
 
             {uploadError && (

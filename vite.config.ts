@@ -77,6 +77,12 @@ export default defineConfig({
     // Only scan the app entry HTML; avoids crawling unrelated *.html files
     // if a legacy snapshot accidentally contains leaked package folders.
     entries: ['index.html'],
+    // ffmpeg.wasm starts its worker with `new URL("./worker.js", import.meta.url)`.
+    // Pre-bundling copies the module into deps/ but not that file, so the worker
+    // request 404s and FFmpeg.load() waits forever. Serving the package's own ES
+    // modules keeps the relative URL pointing at a real file. The production
+    // build resolves it correctly either way.
+    exclude: ['@ffmpeg/ffmpeg', '@ffmpeg/util'],
     include: [
       'react',
       'react/jsx-runtime',
