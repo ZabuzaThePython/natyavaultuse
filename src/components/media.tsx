@@ -21,6 +21,7 @@ import {
   AlertTriangle,
   Folder,
   Loader2,
+  Minimize2,
   Music2,
   Pause,
   Pencil,
@@ -166,6 +167,7 @@ export function VideoDialog({
   onOpenChange,
   onEdit,
   onDelete,
+  onShrink,
   startAt = 0,
 }: {
   item: MediaItem | null;
@@ -175,6 +177,8 @@ export function VideoDialog({
   onEdit?: (item: MediaItem) => void;
   /** Remove the clip while it is open. */
   onDelete?: (item: MediaItem) => void;
+  /** Re-save an oversized clip at 1080p so it streams smoothly. */
+  onShrink?: (item: MediaItem) => void;
   startAt?: number;
 }) {
   if (!item) return null;
@@ -199,8 +203,20 @@ export function VideoDialog({
           open={open}
           startAt={startAt}
         />
-        {(onEdit || onDelete) && (
+        {(onEdit || onDelete || onShrink) && (
           <div className="flex flex-wrap justify-end gap-2">
+            {onShrink && item.kind === "video" && !item.youtubeId && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="cursor-pointer"
+                onClick={() => onShrink(item)}
+              >
+                <Minimize2 className="size-4" />
+                Shrink
+              </Button>
+            )}
             {onEdit && (
               <Button
                 type="button"

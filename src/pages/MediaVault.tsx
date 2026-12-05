@@ -82,6 +82,7 @@ import {
   HardDrive,
   Link as LinkIcon,
   Loader2,
+  Minimize2,
   Music2,
   Pencil,
   Plus,
@@ -183,6 +184,13 @@ export default function MediaVault() {
   }));
   const [file, setFile] = useState<File | null>(null);
   const [saving, setSaving] = useState(false);
+  /** The clip waiting for a yes before it is re-saved smaller. */
+  const [shrinkTarget, setShrinkTarget] = useState<VaultItem | null>(null);
+  /** Progress while an existing clip is being re-encoded. */
+  const [shrinkProgress, setShrinkProgress] = useState<{
+    message: string;
+    fraction: number | null;
+  } | null>(null);
   /** Why the last upload attempt was refused, shown inside the dialog. */
   const [uploadError, setUploadError] = useState<string | null>(null);
   /** How far adding a video has got: reading, converting, or saving. */
@@ -1133,21 +1141,59 @@ export default function MediaVault() {
 
     setSaving(true);
     setUploadError(null);
-    setLinkProgress({ message: "Checking the video…", fraction: null });
+    const report = (message: string, fraction: number | null) =>
+      setLinkProgress({ message, fraction });
+    report("Checking the video…", null);
     try {
-      // Every video is re-saved so it plays in every browser — a phone's .mov
-      // is exactly what Chrome refuses to decode. A clip that cannot be
-      // converted is still stored, with a warning that it may not play.
-      const prepared = await playableVideoFile(file, (message, fraction) =>
-        setLinkProgress({ message, fraction }),
-      );
-      if (prepared.warning) {
-        toast.warning(prepared.warning, { duration: 10000 });
+      let stored = file;
+      // A clip too big for the in-memory converter is shrunk in chunks instead,
+      // so a 4K recording is saved as something that streams smoothly. Nothing
+      // is stored until the smaller file exists, so this never uses more space.
+      if (kind === "video" && file.size > MAX_LINK_BYTES) {
+        try {
+          // Loaded on demand: the converter is large and only big uploads use it.
+          const { shrinkVideo, sizeText } = await import("@/lib/shrink-video");
+          const shrunk = await shrinkVideo(
+            { kind: "blob", blob: file },
+            file.name,
+            report,
+          );
+          stored = shrunk.file;
+          report(
+            `Shrunk to ${sizeText(shrunk.after)} (was ${sizeText(
+              shrunk.before,
+            )})`,
+            1,
+          );
+          toast.success(
+            `Shrunk to ${shrunk.height}p — ${sizeText(
+              shrunk.after,
+            )} instead of ${sizeText(shrunk.before)}.`,
+          );
+        } catch (error) {
+          console.error("Shrinking failed:", error);
+          toast.warning(
+            error instanceof Error
+              ? `${error.message} Saving it as it is.`
+              : "Could not shrink this video; saving it as it is.",
+            { duration: 12000 },
+          );
+        }
+      }
+      if (stored === file) {
+        // Every video is re-saved so it plays in every browser — a phone's .mov
+        // is exactly what Chrome refuses to decode. A clip that cannot be
+        // converted is still stored, with a warning that it may not play.
+        const prepared = await playableVideoFile(file, report);
+        if (prepared.warning) {
+          toast.warning(prepared.warning, { duration: 10000 });
+        }
+        stored = prepared.file;
       }
       await publishUpload(
-        prepared.file,
+        stored,
         form.title.trim(),
-        detectKind(prepared.file) ?? kind,
+        detectKind(stored) ?? kind,
       );
       setUploadOpen(false);
     } catch (error) {
@@ -1161,6 +1207,90 @@ export default function MediaVault() {
     } finally {
       setSaving(false);
       setLinkProgress(null);
+    }
+  };
+
+  /**
+   * Re-save an oversized class clip at 1080p.
+   *
+   * The smaller file is published first, and only once it is safely stored is
+   * the original row — and the original bytes in Drive — removed. A failure at
+   * any point therefore leaves the clip exactly as it was, and the vault never
+   * ends up using more space than it started with.
+   */
+  const runShrink = async (item: VaultItem) => {
+    if (!item.driveFileId) {
+      toast.error("This clip has no file behind it to shrink.");
+      return;
+    }
+    // Loaded on demand: the converter is large and most visits never shrink.
+    const { canShrinkVideo, shrinkVideo, sizeText } = await import(
+      "@/lib/shrink-video"
+    );
+    if (!canShrinkVideo()) {
+      toast.error(
+        "This browser cannot convert video. Try Safari, Chrome or Edge on a computer.",
+      );
+      return;
+    }
+
+    setShrinkTarget(null);
+    const report = (message: string, fraction: number | null) =>
+      setShrinkProgress({ message, fraction });
+    report("Reading the video…", null);
+    try {
+      const resolved = await resolveDriveFile({ fileId: item.driveFileId });
+      if (!resolved?.url) {
+        throw new Error("Could not read that file from Google Drive.");
+      }
+      const shrunk = await shrinkVideo(
+        { kind: "url", url: resolved.url },
+        item.title,
+        report,
+      );
+
+      report("Saving the smaller file…", null);
+      await publishUpload(shrunk.file, item.title, "video");
+
+      // Only now is the old clip expendable.
+      if (item.sharedId) {
+        const result = await removeSharedMedia({ id: item.sharedId });
+        if (!result.ok) {
+          toast.error(
+            `Shrunk to ${sizeText(shrunk.after)}, but the old copy could not be removed (${
+              result.error ?? "unknown error"
+            }). Both are in the vault for now.`,
+          );
+          return;
+        }
+        const localCopy = vault.media.find(
+          (m) => m.driveFileId === item.driveFileId,
+        );
+        if (localCopy) removeMedia(localCopy.id);
+      } else {
+        removeMedia(item.id);
+        try {
+          await removeFromDrive({ fileId: item.driveFileId });
+        } catch (error) {
+          console.error("Drive delete failed:", error);
+          toast.error(
+            "Shrunk, but the original could not be deleted from Drive — both copies are there for now.",
+          );
+          return;
+        }
+      }
+
+      toast.success(
+        `“${item.title}” is now ${shrunk.height}p — ${sizeText(shrunk.after)}.`,
+      );
+    } catch (error) {
+      console.error("Shrink failed:", error);
+      toast.error(
+        error instanceof Error ? error.message : "Could not shrink that video.",
+        { duration: 12000 },
+      );
+    } finally {
+      setShrinkProgress(null);
     }
   };
 
@@ -2343,11 +2473,78 @@ export default function MediaVault() {
         </DialogContent>
       </Dialog>
 
+      <Dialog
+        open={shrinkTarget !== null || shrinkProgress !== null}
+        onOpenChange={(open) => {
+          // A conversion in flight must not be dismissed by a stray click.
+          if (!open && !shrinkProgress) setShrinkTarget(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Shrink “{shrinkTarget?.title ?? "this clip"}”?</DialogTitle>
+            <DialogDescription>
+              {shrinkProgress
+                ? "This runs in this tab, so keep it open until it finishes."
+                : "This re-saves the clip at 1080p, which plays smoothly on any connection. The smaller file replaces the original: the 4K original is deleted from Google Drive once the new one is saved, so you end up with less space used, never more."}
+            </DialogDescription>
+          </DialogHeader>
+
+          {shrinkProgress ? (
+            <div className="flex flex-col gap-2">
+              <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                <Loader2 className="size-3.5 shrink-0 animate-spin" />
+                <span className="min-w-0 flex-1">{shrinkProgress.message}</span>
+                {shrinkProgress.fraction !== null && (
+                  <span className="shrink-0 tabular-nums">
+                    {Math.round(shrinkProgress.fraction * 100)}%
+                  </span>
+                )}
+              </p>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                <div
+                  className="h-full rounded-full bg-primary transition-[width] duration-300"
+                  style={{
+                    width: `${Math.round((shrinkProgress.fraction ?? 0) * 100)}%`,
+                  }}
+                />
+              </div>
+            </div>
+          ) : (
+            <DialogFooter className="gap-2 sm:justify-end">
+              <Button
+                type="button"
+                variant="outline"
+                className="cursor-pointer"
+                onClick={() => setShrinkTarget(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                className="cursor-pointer"
+                onClick={() => {
+                  if (shrinkTarget) void runShrink(shrinkTarget);
+                }}
+              >
+                <Minimize2 className="size-4" />
+                Shrink it
+              </Button>
+            </DialogFooter>
+          )}
+        </DialogContent>
+      </Dialog>
+
       <VideoDialog
         item={playing}
         open={playing !== null}
         onOpenChange={(open) => {
           if (!open) setPlaying(null);
+        }}
+        onShrink={(item) => {
+          // Close the player so the confirmation is the only dialog on screen.
+          setPlaying(null);
+          setShrinkTarget(item as VaultItem);
         }}
         onEdit={(item) => {
           // Close the player so the edit form is the only dialog on screen.
