@@ -253,8 +253,17 @@ function VideoFrame({
   );
   const src = driveFileId ? driveUrl : fallbackSrc;
   const videoRef = useRef<HTMLVideoElement>(null);
-  const [failedSrc, setFailedSrc] = useState<string | null>(null);
-  const failed = failedSrc === src;
+  // The failure is keyed by source so a refreshed Drive link (a new URL)
+  // clears a previous error instead of the clip staying stuck on it.
+  const [failure, setFailure] = useState<{
+    src: string;
+    code: number | null;
+  } | null>(null);
+  const failed = failure?.src === src;
+  // MEDIA_ERR_DECODE (3) and MEDIA_ERR_SRC_NOT_SUPPORTED (4) mean the bytes
+  // arrived but this browser cannot decode them — which for this app almost
+  // always means a phone's HEVC QuickTime clip opened in Chrome.
+  const codecProblem = failure?.code === 3 || failure?.code === 4;
 
   useEffect(() => {
     const el = videoRef.current;
@@ -297,11 +306,24 @@ function VideoFrame({
 
   if (failed || !src) {
     return (
-      <div className="flex aspect-video flex-col items-center justify-center gap-2 rounded-lg bg-muted text-center">
+      <div className="flex aspect-video flex-col items-center justify-center gap-2 rounded-lg bg-muted px-6 text-center">
         <AlertTriangle className="size-5 text-muted-foreground" />
-        <p className="text-sm text-muted-foreground">
-          This preview clip could not load. Uploads from your device play here.
-        </p>
+        {codecProblem ? (
+          <>
+            <p className="text-sm font-medium">
+              This browser can’t decode this clip
+            </p>
+            <p className="max-w-sm text-xs text-muted-foreground">
+              It is a QuickTime file with HEVC video, which Chrome and Edge
+              cannot play — Safari can. Re-export it as an H.264 MP4 to watch it
+              anywhere.
+            </p>
+          </>
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            This clip could not load. Check your connection and try again.
+          </p>
+        )}
       </div>
     );
   }
@@ -313,7 +335,9 @@ function VideoFrame({
       controls
       playsInline
       preload="metadata"
-      onError={() => setFailedSrc(src)}
+      onError={(event) =>
+        setFailure({ src, code: event.currentTarget.error?.code ?? null })
+      }
       className="aspect-video w-full rounded-lg bg-black"
     />
   );

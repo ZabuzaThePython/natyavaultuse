@@ -230,12 +230,53 @@ async function fetchBytes(
 // ---------------------------------------------------------------- convert
 
 /**
- * Rewrap the video as a QuickTime `.mov`.
+ * Codecs the browsers that run this app can actually decode.
  *
- * The streams are copied rather than re-encoded whenever they already fit in
- * a `.mov` container — that keeps the original quality and takes seconds. Only
- * a codec the container can't hold (VP9 or AV1 from a `.webm`, say) is
- * re-encoded to H.264.
+ * A `.mov` holding HEVC (what every recent iPhone records) or PCM audio will
+ * be stored happily and then refuse to play in Chrome and Edge — the clip
+ * either never starts or plays with no sound. So the conversion only copies a
+ * stream when it is one of these, and re-encodes anything else.
+ */
+const COPYABLE_VIDEO = new Set(["h264"]);
+const COPYABLE_AUDIO = new Set(["aac", "mp3"]);
+
+/**
+ * The codecs inside a file, read from ffmpeg's own report on it.
+ *
+ * Running `ffmpeg -i` with no output writes the stream list to the log and
+ * exits non-zero, which is the cheapest way to ask "what is in here?" without
+ * ffprobe (the WebAssembly build ships no separate binary).
+ */
+async function probeCodecs(
+  ffmpeg: FFmpeg,
+  inputName: string,
+): Promise<{ video: string | null; audio: string | null }> {
+  let log = "";
+  const onLog = ({ message }: { message: string }) => {
+    log += `${message}\n`;
+  };
+  ffmpeg.on("log", onLog);
+  try {
+    // Expected to fail: there is no output file to write.
+    await ffmpeg.exec(["-i", inputName]).catch(() => undefined);
+  } finally {
+    ffmpeg.off("log", onLog);
+  }
+  return {
+    video: /Video:\s*([A-Za-z0-9_]+)/.exec(log)?.[1]?.toLowerCase() ?? null,
+    audio: /Audio:\s*([A-Za-z0-9_]+)/.exec(log)?.[1]?.toLowerCase() ?? null,
+  };
+}
+
+/**
+ * Rewrap the video as a QuickTime `.mov` built to play anywhere.
+ *
+ * Streams are copied when they are already H.264 + AAC — that keeps the
+ * original quality and takes seconds. Anything else (HEVC from a phone, VP9
+ * from a `.webm`, Opus or PCM audio) is re-encoded, because copying it would
+ * produce a file this app cannot play back. The index is always moved to the
+ * front (`+faststart`), so playback starts instead of waiting for the whole
+ * file.
  */
 async function remuxToMov(
   bytes: Uint8Array,
@@ -256,12 +297,31 @@ async function remuxToMov(
   ffmpeg.on("progress", onProgress);
 
   try {
+    report("Checking the video…", null);
+    const codecs = await probeCodecs(ffmpeg, inputName);
+    const playable =
+      codecs.video !== null &&
+      COPYABLE_VIDEO.has(codecs.video) &&
+      (codecs.audio === null || COPYABLE_AUDIO.has(codecs.audio));
+
     report("Converting to QuickTime .mov…", null);
     let code = await ffmpeg.exec([
       "-i",
       inputName,
-      "-c",
-      "copy",
+      ...(playable
+        ? ["-c", "copy"]
+        : [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+          ]),
       "-movflags",
       "+faststart",
       "-f",
@@ -269,7 +329,9 @@ async function remuxToMov(
       outputName,
     ]);
 
-    if (code !== 0) {
+    if (code !== 0 && playable) {
+      // The copy failed for a reason the codec check did not catch; re-encode
+      // rather than hand back a file nothing can play.
       report("Converting to QuickTime .mov (re-encoding)…", null);
       code = await ffmpeg.exec([
         "-i",
