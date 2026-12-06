@@ -1,4 +1,5 @@
 import { AddToHomeScreenDialog } from "@/components/AddToHomeScreenDialog";
+import { JobDock } from "@/components/job-dock";
 import { FullNamePrompt } from "@/components/full-name-prompt";
 import { StudioPrompt } from "@/components/studio-prompt";
 import { NotificationsPrompt } from "@/components/notifications-prompt";
@@ -949,6 +950,10 @@ export default function AppShell() {
       {/* Offered straight after those steps (or on launch of the installed
           app), then only from the bell in Messages. */}
       <NotificationsPrompt autoOpen />
+      {/* Shrinking and uploading carry on while the person walks around the
+          app, so their progress sits above every page rather than inside the
+          vault. */}
+      <JobDock />
     </SidebarProvider>
   );
 }

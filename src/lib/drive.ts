@@ -76,6 +76,48 @@ export function driveKind(
   return null;
 }
 
+/** What a Drive PUT came back with. */
+interface DrivePutResult {
+  ok: boolean;
+  status: number;
+  text: string;
+}
+
+/**
+ * PUT the bytes, saying how much has gone so far.
+ *
+ * `fetch` cannot report upload progress, and a 2.8 GB clip gives no sign of
+ * life for minutes — which looks exactly like a frozen page. XHR can, so the
+ * progress bar keeps moving while the bytes are on their way.
+ */
+function putToDrive(
+  url: string,
+  file: File,
+  mimeType: string,
+  onProgress?: (fraction: number) => void,
+): Promise<DrivePutResult> {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open("PUT", url);
+    request.setRequestHeader("Content-Type", mimeType);
+    request.upload.onprogress = (event) => {
+      if (!onProgress || !event.lengthComputable || event.total === 0) return;
+      onProgress(event.loaded / event.total);
+    };
+    request.onload = () =>
+      resolve({
+        ok: request.status >= 200 && request.status < 300,
+        status: request.status,
+        text: request.responseText,
+      });
+    // A blocked request (the preview iframe's CSP, or no network) rejects,
+    // which is what sends the upload through the Convex relay instead.
+    request.onerror = () => reject(new Error("Network request failed"));
+    request.onabort = () => reject(new Error("Upload cancelled"));
+    request.send(file);
+  });
+}
+
 /**
  * Uploads a File to the user's Google Drive.
  *
@@ -102,6 +144,8 @@ export async function uploadFileToDrive(
       size: number;
     }) => Promise<Omit<DriveUploadResult, "target">>;
     cancelUpload?: (args: { uploadUrl: string }) => Promise<{ ok: boolean }>;
+    /** How much of the file has been sent, 0–1. */
+    onProgress?: (fraction: number) => void;
   },
   /** The class this upload belongs to, when it is a class upload. */
   classCode?: string | null,
@@ -114,22 +158,19 @@ export async function uploadFileToDrive(
     ...(classCode ? { code: classCode } : {}),
   });
 
-  let response: Response;
+  let response: DrivePutResult;
   try {
-    response = await fetch(uploadUrl, {
-      method: "PUT",
-      headers: { "Content-Type": mimeType },
-      body: file,
-    });
+    response = await putToDrive(uploadUrl, file, mimeType, callbacks.onProgress);
   } catch {
     // Direct call blocked (e.g. the preview iframe's CSP) — relay through the
     // Convex site, which is allowed to reach Google.
     try {
-      response = await fetch(proxiedUploadUrl(uploadUrl), {
-        method: "PUT",
-        headers: { "Content-Type": mimeType },
-        body: file,
-      });
+      response = await putToDrive(
+        proxiedUploadUrl(uploadUrl),
+        file,
+        mimeType,
+        callbacks.onProgress,
+      );
     } catch (error) {
       // The session may have created a file; drop it so nothing is left behind.
       void callbacks.cancelUpload?.({ uploadUrl });
@@ -142,11 +183,12 @@ export async function uploadFileToDrive(
     throw new Error(`Google Drive upload failed with status ${response.status}`);
   }
 
-  const json = (await response.json()) as {
-    id?: string;
-    name?: string;
-    size?: string;
-  };
+  let json: { id?: string; name?: string; size?: string };
+  try {
+    json = JSON.parse(response.text) as { id?: string; name?: string; size?: string };
+  } catch {
+    throw new Error("Google Drive did not return a file id.");
+  }
   if (!json.id) throw new Error("Google Drive did not return a file id.");
   const size = json.size ? Number(json.size) : file.size;
   const finished = await callbacks.finishUpload({

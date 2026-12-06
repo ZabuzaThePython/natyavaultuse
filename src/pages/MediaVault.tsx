@@ -44,6 +44,7 @@ import {
   MAX_LINK_BYTES,
   playableVideoFile,
 } from "@/lib/link-video";
+import { startMediaJob } from "@/lib/media-jobs";
 import { useStudioName } from "@/lib/studios";
 import { vaultItems, type VaultItem } from "@/lib/vault-shared";
 import { youtubeIdFrom } from "@/lib/youtube";
@@ -80,8 +81,8 @@ import {
   FolderPlus,
   GripVertical,
   HardDrive,
+  Info,
   Link as LinkIcon,
-  Loader2,
   Minimize2,
   Music2,
   Pencil,
@@ -186,18 +187,8 @@ export default function MediaVault() {
   const [saving, setSaving] = useState(false);
   /** The clip waiting for a yes before it is re-saved smaller. */
   const [shrinkTarget, setShrinkTarget] = useState<VaultItem | null>(null);
-  /** Progress while an existing clip is being re-encoded. */
-  const [shrinkProgress, setShrinkProgress] = useState<{
-    message: string;
-    fraction: number | null;
-  } | null>(null);
   /** Why the last upload attempt was refused, shown inside the dialog. */
   const [uploadError, setUploadError] = useState<string | null>(null);
-  /** How far adding a video has got: reading, converting, or saving. */
-  const [linkProgress, setLinkProgress] = useState<{
-    message: string;
-    fraction: number | null;
-  } | null>(null);
 
   const [folderDialog, setFolderDialog] = useState<{
     mode: "create" | "rename";
@@ -230,14 +221,8 @@ export default function MediaVault() {
   const [loadingDrive, setLoadingDrive] = useState(false);
   // The Drive folder id currently being imported (whole folder + subfolders).
   const [busyDriveFolder, setBusyDriveFolder] = useState<string | null>(null);
-  /** What a Drive import is doing — shown while it re-saves a video. */
-  const [driveJob, setDriveJob] = useState<{
-    name: string;
-    message: string;
-    fraction: number | null;
-    position?: number;
-    total?: number;
-  } | null>(null);
+  // The single Drive file being added, so its button cannot be pressed twice.
+  const [busyDriveFile, setBusyDriveFile] = useState<string | null>(null);
 
   // ------------------------------------------------------------ google drive
   const navigate = useNavigate();
@@ -555,14 +540,65 @@ export default function MediaVault() {
       mimeType: file.mimeType,
       size: file.size,
       converted: false,
+      note: undefined as string | undefined,
     };
     if (driveKind(file.mimeType, file.name) !== "video") return unchanged;
-    // No point downloading something the converter would refuse anyway.
-    if (file.size > MAX_LINK_BYTES) return unchanged;
+
+    const callbacks = {
+      startUpload: startDriveUpload,
+      finishUpload: finishDriveUpload,
+      cancelUpload: cancelDriveUpload,
+      // The copy is uploaded here, so the bar can move while it goes.
+      onProgress: (fraction: number) =>
+        report("Uploading the playable copy…", fraction),
+    };
 
     try {
       const resolved = await resolveDriveFile({ fileId: file.fileId });
       if (!resolved?.url) return unchanged;
+
+      // 250 MB and up is shrunk in chunks at 1080p: those are the clips that
+      // stall, because playing them needs more bandwidth than the relay can
+      // carry. A file sent up to Drive from another computer lands here just
+      // the same, so it is made smooth on the way in.
+      if (file.size >= MAX_LINK_BYTES) {
+        const { canShrinkVideo, shrinkVideo, sizeText } = await import(
+          "@/lib/shrink-video"
+        );
+        if (!canShrinkVideo()) {
+          report(
+            `“${file.name}” is ${sizeText(
+              file.size,
+            )} — this browser cannot shrink it, so it is added as it is.`,
+            null,
+          );
+          return unchanged;
+        }
+        report(`Shrinking “${file.name}” to 1080p…`, null);
+        const shrunk = await shrinkVideo(
+          { kind: "url", url: resolved.url, size: file.size },
+          file.name,
+          report,
+        );
+        report("Saving the 1080p copy…", null);
+        const stored = await uploadFileToDrive(
+          shrunk.file,
+          shrunk.file.name,
+          callbacks,
+          classUpload ? vault.classCode : null,
+        );
+        return {
+          driveFileId: stored.fileId,
+          name: shrunk.file.name,
+          mimeType: "video/mp4",
+          size: shrunk.file.size,
+          converted: true,
+          note: `Shrunk to ${shrunk.height}p — ${sizeText(
+            shrunk.after,
+          )} instead of ${sizeText(shrunk.before)}.`,
+        };
+      }
+
       report(`Reading “${file.name}”…`, null);
       const response = await fetch(resolved.url);
       if (!response.ok) return unchanged;
@@ -578,11 +614,7 @@ export default function MediaVault() {
       const stored = await uploadFileToDrive(
         prepared.file,
         prepared.file.name,
-        {
-          startUpload: startDriveUpload,
-          finishUpload: finishDriveUpload,
-          cancelUpload: cancelDriveUpload,
-        },
+        callbacks,
         classUpload ? vault.classCode : null,
       );
       return {
@@ -591,6 +623,7 @@ export default function MediaVault() {
         mimeType: "video/quicktime",
         size: prepared.file.size,
         converted: true,
+        note: "Re-saved as a playable .mov.",
       };
     } catch (error) {
       console.error("Drive video conversion failed:", error);
@@ -599,7 +632,14 @@ export default function MediaVault() {
   };
 
   /** Vault import payload for a Drive folder and everything inside it (deep). */
-  const buildSubtreePayload = async (rootId: string) => {
+  const buildSubtreePayload = async (
+    rootId: string,
+    report: (
+      message: string,
+      fraction: number | null,
+      extra?: { position?: number; total?: number },
+    ) => void,
+  ) => {
     const subtree = await listDriveSubtree({ folderId: rootId });
     const keyOf = new Map<string, string>();
     const folders: DriveImportFolder[] = subtree.folders.map((folder) => {
@@ -627,10 +667,7 @@ export default function MediaVault() {
         continue;
       }
       const repaired = await repairDriveVideo(file, (message, fraction) =>
-        setDriveJob({
-          name: file.name,
-          message,
-          fraction,
+        report(message, fraction, {
           position: index + 1,
           total: pending.length,
         }),
@@ -647,17 +684,27 @@ export default function MediaVault() {
       );
       if (entry) files.push(entry);
     }
-    setDriveJob(null);
     return { folders, files, skipped };
   };
 
   /** Add a whole Drive folder — subfolders and files — to the vault. */
   const handleAddDriveFolder = async (folder: DriveBrowseFolder) => {
     setBusyDriveFolder(folder.id);
+    const job = startMediaJob({
+      kind: "import",
+      title: folder.name,
+      message: "Reading the folder…",
+    });
     try {
-      const { folders, files, skipped } = await buildSubtreePayload(folder.id);
+      const { folders, files, skipped } = await buildSubtreePayload(
+        folder.id,
+        job.report,
+      );
       const result = importFromDrive(folders, files, openFolder);
       const sharedCount = await shareImported(files);
+      job.succeed(
+        `Added ${result.media} file${result.media === 1 ? "" : "s"}.`,
+      );
       toast.success(
         `Added “${folder.name}” — ${result.media} file${
           result.media === 1 ? "" : "s"
@@ -667,6 +714,11 @@ export default function MediaVault() {
       );
     } catch (error) {
       console.error("Drive folder import failed:", error);
+      job.fail(
+        error instanceof Error
+          ? error.message
+          : "Could not import that folder from Google Drive.",
+      );
       toast.error(
         error instanceof Error
           ? error.message
@@ -674,8 +726,6 @@ export default function MediaVault() {
       );
     } finally {
       setBusyDriveFolder(null);
-      // A failed import must not leave the progress line stuck on screen.
-      setDriveJob(null);
     }
   };
 
@@ -686,11 +736,14 @@ export default function MediaVault() {
       );
       return;
     }
-    setDriveJob({ name: file.name, message: "Checking the video…", fraction: null });
+    setBusyDriveFile(file.fileId);
+    const job = startMediaJob({
+      kind: "import",
+      title: file.name,
+      message: "Checking the video…",
+    });
     try {
-      const repaired = await repairDriveVideo(file, (message, fraction) =>
-        setDriveJob({ name: file.name, message, fraction }),
-      );
+      const repaired = await repairDriveVideo(file, job.report);
       const entry = toImportFile(
         {
           ...file,
@@ -701,17 +754,41 @@ export default function MediaVault() {
         },
         null,
       );
-      if (!entry) return;
+      if (!entry) {
+        job.fail("That file has no audio or video in it, so it was not added.");
+        return;
+      }
       const imported = [entry];
       importFromDrive([], imported, openFolder);
       const sharedCount = await shareImported(imported);
+      job.succeed(`Added “${repaired.name}” to the vault.`);
       toast.success(
         `Added “${repaired.name}” to the vault${
           sharedCount > 0 ? " — everyone in your class can play it" : ""
-        }.${repaired.converted ? " Re-saved as a playable .mov." : ""}`,
+        }.${repaired.note ? ` ${repaired.note}` : ""}`,
+      );
+      // Shrinking makes a copy in the archive; the file it came from is still
+      // where it was, so say so instead of quietly doubling their storage.
+      if (repaired.converted && file.size >= MAX_LINK_BYTES) {
+        toast.info(
+          "The original large file is still in your Drive — delete it there if you don't need it.",
+          { duration: 15000 },
+        );
+      }
+    } catch (error) {
+      console.error("Drive file import failed:", error);
+      job.fail(
+        error instanceof Error
+          ? error.message
+          : "Could not add that file from Google Drive.",
+      );
+      toast.error(
+        error instanceof Error
+          ? error.message
+          : "Could not add that file from Google Drive.",
       );
     } finally {
-      setDriveJob(null);
+      setBusyDriveFile(null);
     }
   };
 
@@ -726,12 +803,17 @@ export default function MediaVault() {
       return;
     }
     setLoadingDrive(true);
+    const job = startMediaJob({
+      kind: "import",
+      title: "Google Drive",
+      message: "Reading the folder…",
+    });
     try {
       const folders: DriveImportFolder[] = [];
       const files: DriveImportFile[] = [];
       let skipped = 0;
       for (const folder of foldersAtLevel) {
-        const payload = await buildSubtreePayload(folder.id);
+        const payload = await buildSubtreePayload(folder.id, job.report);
         folders.push(...payload.folders);
         files.push(...payload.files);
         skipped += payload.skipped;
@@ -742,10 +824,7 @@ export default function MediaVault() {
           continue;
         }
         const repaired = await repairDriveVideo(file, (message, fraction) =>
-          setDriveJob({
-            name: file.name,
-            message,
-            fraction,
+          job.report(message, fraction, {
             position: index + 1,
             total: filesAtLevel.length,
           }),
@@ -762,9 +841,11 @@ export default function MediaVault() {
         );
         if (entry) files.push(entry);
       }
-      setDriveJob(null);
       const result = importFromDrive(folders, files, openFolder);
       const sharedCount = await shareImported(files);
+      job.succeed(
+        `Added ${result.media} file${result.media === 1 ? "" : "s"}.`,
+      );
       toast.success(
         `Added ${result.media} file${result.media === 1 ? "" : "s"} in ${
           result.folders
@@ -775,6 +856,11 @@ export default function MediaVault() {
       setDrivePickerOpen(false);
     } catch (error) {
       console.error("Drive import failed:", error);
+      job.fail(
+        error instanceof Error
+          ? error.message
+          : "Could not import from Google Drive.",
+      );
       toast.error(
         error instanceof Error
           ? error.message
@@ -782,7 +868,6 @@ export default function MediaVault() {
       );
     } finally {
       setLoadingDrive(false);
-      setDriveJob(null);
     }
   };
 
@@ -849,7 +934,6 @@ export default function MediaVault() {
     setForm({ title: "", folderId: openFolder ?? ROOT, link: "" });
     setFile(null);
     setUploadError(null);
-    setLinkProgress(null);
     setUploadOpen(true);
   };
 
@@ -876,6 +960,7 @@ export default function MediaVault() {
   const storeUpload = async (
     file: File,
     name: string,
+    report?: (message: string, fraction: number | null) => void,
   ): Promise<{
     src: string;
     storage: "persistent" | "session" | "drive";
@@ -893,10 +978,13 @@ export default function MediaVault() {
             startUpload: startDriveUpload,
             finishUpload: finishDriveUpload,
             cancelUpload: cancelDriveUpload,
+            onProgress: (fraction) =>
+              report?.("Uploading to Google Drive…", fraction),
           },
           // A class upload lands in its studio's folder of the archive.
           classUpload ? vault.classCode : null,
         );
+        report?.("Finishing the upload…", null);
         if (result.url) cacheDriveUrl(result.fileId, result.url);
         return {
           src: `drive:${result.fileId}`,
@@ -953,13 +1041,14 @@ export default function MediaVault() {
     chosen: File,
     title: string,
     kind: MediaKind,
+    report?: (message: string, fraction: number | null) => void,
   ) => {
     const mimeType =
       chosen.type || (kind === "audio" ? "audio/*" : "video/*");
 
     // Every account stores in its own Drive when connected; the helper falls
     // back to this browser only when the file fits there.
-    const stored = await storeUpload(chosen, chosen.name || title);
+    const stored = await storeUpload(chosen, chosen.name || title, report);
 
     // A Drive upload belongs to the class shelf, so every member sees it.
     // Only that shared row is written — adding a local copy as well would
@@ -1034,19 +1123,23 @@ export default function MediaVault() {
 
     setSaving(true);
     setUploadError(null);
-    setLinkProgress({ message: "Reading the video…", fraction: null });
+    const job = startMediaJob({
+      kind: "upload",
+      title,
+      message: "Reading the video…",
+    });
     try {
-      const mov = await linkToMovFile(link, title, (message, fraction) =>
-        setLinkProgress({ message, fraction }),
-      );
-      await publishUpload(mov, title, "video");
+      const mov = await linkToMovFile(link, title, job.report);
+      job.report("Saving the clip…", null);
+      await publishUpload(mov, title, "video", job.report);
+      job.succeed("Added to the vault.");
       setUploadOpen(false);
     } catch (error) {
       const message = error instanceof Error ? error.message.trim() : "";
+      job.fail(message || "Could not convert that link. Try another one.");
       setUploadError(message || "Could not convert that link. Try another one.");
     } finally {
       setSaving(false);
-      setLinkProgress(null);
     }
   };
 
@@ -1141,18 +1234,34 @@ export default function MediaVault() {
 
     setSaving(true);
     setUploadError(null);
-    const report = (message: string, fraction: number | null) =>
-      setLinkProgress({ message, fraction });
-    report("Checking the video…", null);
+    // The job is what the corner card follows, so the conversion and the upload
+    // stay visible even if this dialog is closed or another page is opened.
+    const job = startMediaJob({
+      kind: "upload",
+      title: form.title.trim() || file.name,
+      message: "Checking the video…",
+    });
+    const report = job.report;
     try {
       let stored = file;
       // A clip too big for the in-memory converter is shrunk in chunks instead,
       // so a 4K recording is saved as something that streams smoothly. Nothing
       // is stored until the smaller file exists, so this never uses more space.
-      if (kind === "video" && file.size > MAX_LINK_BYTES) {
+      if (kind === "video" && file.size >= MAX_LINK_BYTES) {
         try {
           // Loaded on demand: the converter is large and only big uploads use it.
           const { shrinkVideo, sizeText } = await import("@/lib/shrink-video");
+          // Said before it starts, not after: this takes minutes.
+          toast.info(
+            `“${file.name}” is ${sizeText(
+              file.size,
+            )} — shrinking it to 1080p now so it plays smoothly. Keep this tab open until it finishes.`,
+            { duration: 15000 },
+          );
+          report(
+            `Shrinking ${sizeText(file.size)} to 1080p — keep this tab open…`,
+            null,
+          );
           const shrunk = await shrinkVideo(
             { kind: "blob", blob: file },
             file.name,
@@ -1160,10 +1269,8 @@ export default function MediaVault() {
           );
           stored = shrunk.file;
           report(
-            `Shrunk to ${sizeText(shrunk.after)} (was ${sizeText(
-              shrunk.before,
-            )})`,
-            1,
+            `Shrunk to ${sizeText(shrunk.after)} — saving it…`,
+            null,
           );
           toast.success(
             `Shrunk to ${shrunk.height}p — ${sizeText(
@@ -1194,19 +1301,21 @@ export default function MediaVault() {
         stored,
         form.title.trim(),
         detectKind(stored) ?? kind,
+        report,
       );
+      job.succeed(`${kind === "audio" ? "Track" : "Clip"} saved to the vault.`);
       setUploadOpen(false);
     } catch (error) {
       // Keep the dialog open with the file still chosen, so a connected Drive
       // can be retried without picking the recording again.
       const message =
         error instanceof Error ? error.message.trim() : "";
+      job.fail(message || "Could not read that file. Try another one.");
       setUploadError(
         message || "Could not read that file. Try another one.",
       );
     } finally {
       setSaving(false);
-      setLinkProgress(null);
     }
   };
 
@@ -1235,9 +1344,12 @@ export default function MediaVault() {
     }
 
     setShrinkTarget(null);
-    const report = (message: string, fraction: number | null) =>
-      setShrinkProgress({ message, fraction });
-    report("Reading the video…", null);
+    const job = startMediaJob({
+      kind: "shrink",
+      title: item.title,
+      message: "Reading the video from Google Drive…",
+    });
+    const report = job.report;
     try {
       const resolved = await resolveDriveFile({ fileId: item.driveFileId });
       if (!resolved?.url) {
@@ -1250,12 +1362,17 @@ export default function MediaVault() {
       );
 
       report("Saving the smaller file…", null);
-      await publishUpload(shrunk.file, item.title, "video");
+      await publishUpload(shrunk.file, item.title, "video", report);
 
       // Only now is the old clip expendable.
       if (item.sharedId) {
         const result = await removeSharedMedia({ id: item.sharedId });
         if (!result.ok) {
+          job.fail(
+            `Shrunk to ${sizeText(shrunk.after)}, but the old copy could not be removed (${
+              result.error ?? "unknown error"
+            }).`,
+          );
           toast.error(
             `Shrunk to ${sizeText(shrunk.after)}, but the old copy could not be removed (${
               result.error ?? "unknown error"
@@ -1273,6 +1390,9 @@ export default function MediaVault() {
           await removeFromDrive({ fileId: item.driveFileId });
         } catch (error) {
           console.error("Drive delete failed:", error);
+          job.fail(
+            "Shrunk, but the original could not be deleted from Drive.",
+          );
           toast.error(
             "Shrunk, but the original could not be deleted from Drive — both copies are there for now.",
           );
@@ -1280,17 +1400,23 @@ export default function MediaVault() {
         }
       }
 
+      job.succeed(
+        `Now ${shrunk.height}p — ${sizeText(shrunk.after)} instead of ${sizeText(
+          shrunk.before,
+        )}.`,
+      );
       toast.success(
         `“${item.title}” is now ${shrunk.height}p — ${sizeText(shrunk.after)}.`,
       );
     } catch (error) {
       console.error("Shrink failed:", error);
+      job.fail(
+        error instanceof Error ? error.message : "Could not shrink that video.",
+      );
       toast.error(
         error instanceof Error ? error.message : "Could not shrink that video.",
         { duration: 12000 },
       );
-    } finally {
-      setShrinkProgress(null);
     }
   };
 
@@ -2080,29 +2206,21 @@ export default function MediaVault() {
             </div>
             )}
 
-            {linkProgress && (
-              <div className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-muted/40 px-3 py-2">
-                <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-                  <Loader2 className="size-3.5 shrink-0 animate-spin" />
-                  <span className="min-w-0 flex-1">{linkProgress.message}</span>
-                  {linkProgress.fraction !== null && (
-                    <span className="shrink-0 tabular-nums">
-                      {Math.round(linkProgress.fraction * 100)}%
-                    </span>
-                  )}
-                </p>
-                {linkProgress.fraction !== null && (
-                  <div className="h-1.5 overflow-hidden rounded-full bg-muted">
-                    <div
-                      className="h-full rounded-full bg-primary transition-[width]"
-                      style={{
-                        width: `${Math.round(linkProgress.fraction * 100)}%`,
-                      }}
-                    />
-                  </div>
-                )}
-              </div>
-            )}
+            {file &&
+              detectKind(file) === "video" &&
+              file.size >= MAX_LINK_BYTES && (
+                <div className="flex flex-col gap-1 rounded-lg border border-gold/40 bg-gold/10 px-3 py-2 text-xs text-muted-foreground">
+                  <p className="font-medium text-foreground">
+                    This clip is {megabytes(file.size)} — it will be shrunk to
+                    1080p on its way in, so it plays smoothly.
+                  </p>
+                  <p>
+                    Shrinking happens on this device, so keep this tab open
+                    until the bar in the corner finishes. The smaller file is
+                    what gets saved, so the vault uses less space, not more.
+                  </p>
+                </div>
+              )}
 
             {uploadError && (
               <p className="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
@@ -2401,10 +2519,11 @@ export default function MediaVault() {
                           size="sm"
                           variant="outline"
                           className="shrink-0"
+                          disabled={busyDriveFile !== null}
                           onClick={() => handleAddDriveFile(file)}
                         >
                           <Plus className="size-4" />
-                          Add
+                          {busyDriveFile === file.fileId ? "Adding…" : "Add"}
                         </Button>
                       )}
                     </li>
@@ -2414,23 +2533,15 @@ export default function MediaVault() {
             )}
           </div>
 
-          {driveJob && (
-            <div className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-muted/40 px-3 py-2">
-              <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-                <Loader2 className="size-3.5 shrink-0 animate-spin" />
-                <span className="min-w-0 flex-1">
-                  {driveJob.position && driveJob.total
-                    ? `(${driveJob.position}/${driveJob.total}) ${driveJob.message}`
-                    : driveJob.message}
-                </span>
-                {driveJob.fraction !== null && (
-                  <span className="shrink-0 tabular-nums">
-                    {Math.round(driveJob.fraction * 100)}%
-                  </span>
-                )}
-              </p>
-            </div>
-          )}
+          <p className="flex items-start gap-x-2 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+            <Info className="mt-0.5 size-3.5 shrink-0" />
+            <span className="min-w-0 flex-1">
+              A video of 250 MB or more is shrunk to 1080p as it is added, so it
+              plays smoothly — whether it was uploaded here or sent up to Drive
+              first. That runs in this tab: keep it open until the bar in the
+              corner finishes.
+            </span>
+          </p>
 
           <DialogFooter className="gap-2 sm:justify-between">
             <div className="flex items-center gap-1">
@@ -2474,64 +2585,44 @@ export default function MediaVault() {
       </Dialog>
 
       <Dialog
-        open={shrinkTarget !== null || shrinkProgress !== null}
+        open={shrinkTarget !== null}
         onOpenChange={(open) => {
-          // A conversion in flight must not be dismissed by a stray click.
-          if (!open && !shrinkProgress) setShrinkTarget(null);
+          if (!open) setShrinkTarget(null);
         }}
       >
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>Shrink “{shrinkTarget?.title ?? "this clip"}”?</DialogTitle>
             <DialogDescription>
-              {shrinkProgress
-                ? "This runs in this tab, so keep it open until it finishes."
-                : "This re-saves the clip at 1080p, which plays smoothly on any connection. The smaller file replaces the original: the 4K original is deleted from Google Drive once the new one is saved, so you end up with less space used, never more."}
+              This re-saves the clip at 1080p, which plays smoothly on any
+              connection. The smaller file replaces the original: the 4K
+              original is deleted from Google Drive once the new one is saved,
+              so you end up with less space used, never more. It runs in this
+              tab, so keep it open — the progress bar in the corner keeps
+              counting even if you go to another page.
             </DialogDescription>
           </DialogHeader>
 
-          {shrinkProgress ? (
-            <div className="flex flex-col gap-2">
-              <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-                <Loader2 className="size-3.5 shrink-0 animate-spin" />
-                <span className="min-w-0 flex-1">{shrinkProgress.message}</span>
-                {shrinkProgress.fraction !== null && (
-                  <span className="shrink-0 tabular-nums">
-                    {Math.round(shrinkProgress.fraction * 100)}%
-                  </span>
-                )}
-              </p>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                <div
-                  className="h-full rounded-full bg-primary transition-[width] duration-300"
-                  style={{
-                    width: `${Math.round((shrinkProgress.fraction ?? 0) * 100)}%`,
-                  }}
-                />
-              </div>
-            </div>
-          ) : (
-            <DialogFooter className="gap-2 sm:justify-end">
-              <Button
-                type="button"
-                variant="outline"
-                className="cursor-pointer"
-                onClick={() => setShrinkTarget(null)}
-              >
-                Cancel
-              </Button>
-              <Button
-                type="button"
-                className="cursor-pointer"
-                onClick={() => {
-                  if (shrinkTarget) void runShrink(shrinkTarget);
-                }}
-              >
-                <Minimize2 className="size-4" />
-                Shrink it
-              </Button>
-            </DialogFooter>
-          )}
+          <DialogFooter className="gap-2 sm:justify-end">
+            <Button
+              type="button"
+              variant="outline"
+              className="cursor-pointer"
+              onClick={() => setShrinkTarget(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              className="cursor-pointer"
+              onClick={() => {
+                if (shrinkTarget) void runShrink(shrinkTarget);
+              }}
+            >
+              <Minimize2 className="size-4" />
+              Shrink it
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 
