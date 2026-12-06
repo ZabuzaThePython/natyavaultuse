@@ -10,7 +10,8 @@
     "docs:data-model": "node scripts/generate-data-model.mjs",
     "docs:data-model:check": "node scripts/generate-data-model.mjs --check",
     "format": "prettier --write .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "deploy:cloudflare": "npm run build && npx --yes wrangler deploy"
   },
   "dependencies": {
     "@convex-dev/auth": "^0.0.90",

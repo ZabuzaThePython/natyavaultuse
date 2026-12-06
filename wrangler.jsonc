@@ -1,0 +1,22 @@
+/**
+ * Cloudflare Workers deployment for NatyaVault's frontend.
+ *
+ * This is for putting the built app on your own Cloudflare account, separately
+ * from the Freebuff Sites copy. Nothing here runs at request time except the
+ * small SPA fallback in sites-worker.js:
+ *
+ *   npm run deploy:cloudflare        # builds ./dist, then uploads it
+ *
+ * The app needs no runtime variables: the Convex URL is baked into the bundle at
+ * build time, exactly as it is for the Sites deployment.
+ */
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "natyavault",
+  "main": "sites-worker.js",
+  "compatibility_date": "2026-11-18",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS"
+  }
+}
