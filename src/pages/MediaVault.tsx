@@ -2296,10 +2296,11 @@ export default function MediaVault() {
                   </p>
                   <p>
                     If it does need shrinking, that happens on this device, so
-                    keep this tab open and on screen until the bar in the corner
-                    finishes — the screen is held awake so it does not lock.
-                    The smaller file is what gets saved, so the vault uses less
-                    space, not more.
+                    keep this tab open until the bar in the corner finishes —
+                    the screen is held awake while it runs, and “Run in
+                    background” gets the dialog out of the way without stopping
+                    it. The smaller file is what gets saved, so the vault uses
+                    less space, not more.
                   </p>
                 </div>
               )}
@@ -2311,16 +2312,36 @@ export default function MediaVault() {
             )}
 
             <DialogFooter className="gap-2 sm:gap-0">
-              <Button
-                type="button"
-                variant="ghost"
-                onClick={() => setUploadOpen(false)}
-              >
-                Cancel
-              </Button>
-              <Button type="submit" disabled={saving}>
-                {saving ? "Saving…" : "Upload"}
-              </Button>
+              {saving ? (
+                <>
+                  <p className="mr-auto text-[11px] leading-snug text-muted-foreground">
+                    It carries on in the corner if you close this.
+                  </p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="cursor-pointer"
+                    onClick={() => setUploadOpen(false)}
+                  >
+                    <Minimize2 className="size-4" />
+                    Run in background
+                  </Button>
+                  <Button type="submit" disabled>
+                    Working…
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={() => setUploadOpen(false)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button type="submit">Upload</Button>
+                </>
+              )}
             </DialogFooter>
           </form>
         </DialogContent>
@@ -2681,10 +2702,12 @@ export default function MediaVault() {
               connection. The smaller file replaces the original: the 4K
               original is deleted from Google Drive once the new one is saved,
               so you end up with less space used, never more. It runs in this
-              tab, so keep it open and on screen: switching apps or locking the
-              phone pauses it, and the screen is held awake so that does not
-              happen by itself. The corner bar keeps counting even if you move
-              to another page here.
+              tab, so keep it open: on a computer you can switch apps or lock
+              the screen and it keeps going, while on a phone locking the
+              screen pauses it until you unlock. The screen is held awake while
+              it runs, and the corner bar keeps counting even if you move to
+              another page — and can be sent to the background with the
+              minimise button on it.
             </DialogDescription>
           </DialogHeader>
 
