@@ -82,6 +82,15 @@ function subscribe(listener: () => void) {
   };
 }
 
+/**
+ * How often a running job may redraw, in milliseconds.
+ *
+ * Encoding and the progress card share one thread, so the bar deliberately
+ * moves twice a second: fast enough to look alive, slow enough that drawing it
+ * never steals time from the conversion.
+ */
+const REDRAW_MS = 500;
+
 /** Every known job, newest last. Re-renders the caller as they change. */
 export function useMediaJobs(): MediaJob[] {
   return useSyncExternalStore(
@@ -117,9 +126,39 @@ export function startMediaJob(init: {
   publish();
 
   let settled = false;
+  let lastAt = Date.now();
+  let timer: number | null = null;
+  let pending: {
+    message: string;
+    fraction: number | null;
+    extra?: { position?: number; total?: number };
+  } | null = null;
+
+  const cancelTimer = () => {
+    if (timer === null) return;
+    if (typeof window !== "undefined") window.clearTimeout(timer);
+    timer = null;
+  };
+
+  const apply = (update: NonNullable<typeof pending>) => {
+    const job = jobs.get(id);
+    if (!job) return;
+    jobs.set(id, {
+      ...job,
+      message: update.message,
+      fraction: update.fraction,
+      ...(update.extra ?? {}),
+    });
+    lastAt = Date.now();
+    publish();
+  };
+
   const finish = (state: Exclude<MediaJobState, "running">, note?: string) => {
     if (settled) return;
     settled = true;
+    // Drop anything still waiting: the final state is the one that matters.
+    cancelTimer();
+    pending = null;
     const job = jobs.get(id);
     if (!job) return;
     jobs.set(id, {
@@ -139,10 +178,34 @@ export function startMediaJob(init: {
   return {
     id,
     report: (message, fraction = null, extra) => {
+      if (settled) return;
       const job = jobs.get(id);
-      if (!job || settled) return;
-      jobs.set(id, { ...job, message, fraction, ...(extra ?? {}) });
-      publish();
+      if (!job) return;
+
+      const stepChanged =
+        job.message !== message ||
+        (extra?.position ?? job.position) !== job.position ||
+        (extra?.total ?? job.total) !== job.total;
+      pending = { message, fraction, extra };
+
+      // A new step is worth showing at once; a fraction tick waits its turn.
+      if (stepChanged || typeof window === "undefined") {
+        const update = pending;
+        pending = null;
+        cancelTimer();
+        apply(update);
+        return;
+      }
+      if (timer !== null) return;
+
+      const wait = Math.max(0, REDRAW_MS - (Date.now() - lastAt));
+      timer = window.setTimeout(() => {
+        timer = null;
+        if (!pending) return;
+        const update = pending;
+        pending = null;
+        apply(update);
+      }, wait);
     },
     succeed: (note) => finish("done", note),
     fail: (note) => finish("failed", note),

@@ -33,6 +33,15 @@ const TARGET_HEIGHT = 1080;
 const TARGET_BITRATE = 4_000_000;
 const TARGET_AUDIO_BITRATE = 128_000;
 
+/**
+ * Above this, a clip is heavier than a normal connection can stream.
+ *
+ * A file is not slow because it is big — a 400 MB clip at 5 Mbps plays fine.
+ * Only the resolution and the rate the bytes arrive matter, which is what this
+ * decides, so a perfectly good video is not re-encoded for nothing.
+ */
+const SMOOTH_BITRATE = 10_000_000;
+
 export type ShrinkReport = (message: string, fraction: number | null) => void;
 
 /** Where the source bytes come from: a chosen file, or a Drive URL. */
@@ -71,6 +80,108 @@ export function sizeText(bytes: number): string {
   const mb = bytes / (1024 * 1024);
   if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
   return `${Math.round(mb)} MB`;
+}
+
+/** What a clip is, and whether it actually needs re-saving. */
+export interface VideoVerdict {
+  /** True only when shrinking would genuinely make playback smoother. */
+  needed: boolean;
+  width: number;
+  height: number;
+  /** Average bitrate in bits per second; 0 when it could not be read. */
+  bitrate: number;
+  /** A plain-English line for the person, ready to show as-is. */
+  reason: string;
+}
+
+/**
+ * Look at a clip before spending minutes re-encoding it.
+ *
+ * Only the container has to be read, not the picture, so this is quick even for
+ * a multi-gigabyte file, and it works on a machine that cannot decode the video
+ * at all. Anything it cannot inspect is left alone rather than guessed at.
+ */
+export async function checkShrinkVideo(
+  source: ShrinkSource,
+  name: string,
+): Promise<VideoVerdict> {
+  const input = new Input({
+    formats: ALL_FORMATS,
+    source:
+      source.kind === "blob"
+        ? new BlobSource(source.blob)
+        : new UrlSource(source.url),
+  });
+
+  try {
+    const track = await input.getPrimaryVideoTrack();
+    if (!track) {
+      return {
+        needed: false,
+        width: 0,
+        height: 0,
+        bitrate: 0,
+        reason: `“${name}” has no video inside it`,
+      };
+    }
+
+    const height = (await track.getDisplayHeight()) ?? 0;
+    const width = (await track.getDisplayWidth()) ?? 0;
+
+    // Bigger than 1080p is enough to say so without reading any frames — which
+    // also keeps a 2.8 GB file from being downloaded just to measure it.
+    if (height > TARGET_HEIGHT) {
+      return {
+        needed: true,
+        width,
+        height,
+        bitrate: 0,
+        reason: `At ${height}p it is bigger than 1080p, so it needs more bandwidth than most connections carry`,
+      };
+    }
+
+    let bitrate = 0;
+    try {
+      const stats = await track.computePacketStats(120);
+      if (Number.isFinite(stats.averageBitrate)) bitrate = stats.averageBitrate;
+    } catch {
+      // Some containers refuse statistics; the size check below still stands.
+      bitrate = 0;
+    }
+    const mbps = bitrate / 1_000_000;
+
+    if (bitrate > SMOOTH_BITRATE) {
+      return {
+        needed: true,
+        width,
+        height,
+        bitrate,
+        reason: `At ${mbps.toFixed(0)} Mbps it is heavier than a connection can stream smoothly`,
+      };
+    }
+
+    const label = height ? `${height}p` : "This video";
+    return {
+      needed: false,
+      width,
+      height,
+      bitrate,
+      reason: `${label}${
+        bitrate ? ` at ${mbps.toFixed(1)} Mbps` : ""
+      } already plays smoothly`,
+    };
+  } catch (error) {
+    console.warn("Could not inspect video:", error);
+    return {
+      needed: false,
+      width: 0,
+      height: 0,
+      bitrate: 0,
+      reason: `“${name}” could not be read here, so it is left exactly as it is`,
+    };
+  } finally {
+    await input.dispose();
+  }
 }
 
 /** Why a clip could not be read on this machine, in words that help. */

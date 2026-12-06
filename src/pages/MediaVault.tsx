@@ -562,14 +562,23 @@ export default function MediaVault() {
       // carry. A file sent up to Drive from another computer lands here just
       // the same, so it is made smooth on the way in.
       if (file.size >= MAX_LINK_BYTES) {
-        const { canShrinkVideo, shrinkVideo, sizeText } = await import(
-          "@/lib/shrink-video"
+        const { canShrinkVideo, checkShrinkVideo, shrinkVideo, sizeText } =
+          await import("@/lib/shrink-video");
+
+        // A large file is not automatically a slow one. Only a clip that is
+        // above 1080p, or too heavy to stream, is worth re-encoding.
+        report(`Checking whether “${file.name}” needs shrinking…`, null);
+        const verdict = await checkShrinkVideo(
+          { kind: "url", url: resolved.url, size: file.size },
+          file.name,
         );
+        if (!verdict.needed) {
+          report(`${verdict.reason} — added as it is.`, null);
+          return unchanged;
+        }
         if (!canShrinkVideo()) {
           report(
-            `“${file.name}” is ${sizeText(
-              file.size,
-            )} — this browser cannot shrink it, so it is added as it is.`,
+            `${verdict.reason}. This browser cannot shrink it, so it is added as it is.`,
             null,
           );
           return unchanged;
@@ -1250,33 +1259,50 @@ export default function MediaVault() {
       if (kind === "video" && file.size >= MAX_LINK_BYTES) {
         try {
           // Loaded on demand: the converter is large and only big uploads use it.
-          const { shrinkVideo, sizeText } = await import("@/lib/shrink-video");
-          // Said before it starts, not after: this takes minutes.
-          toast.info(
-            `“${file.name}” is ${sizeText(
-              file.size,
-            )} — shrinking it to 1080p now so it plays smoothly. Keep this tab open until it finishes.`,
-            { duration: 15000 },
-          );
-          report(
-            `Shrinking ${sizeText(file.size)} to 1080p — keep this tab open…`,
-            null,
-          );
-          const shrunk = await shrinkVideo(
+          const { canShrinkVideo, checkShrinkVideo, shrinkVideo, sizeText } =
+            await import("@/lib/shrink-video");
+
+          // A big file is not automatically a slow one: 1080p at a sane
+          // bitrate already streams, so it is saved untouched instead of being
+          // re-encoded for nothing.
+          report("Checking whether this clip needs shrinking…", null);
+          const verdict = await checkShrinkVideo(
             { kind: "blob", blob: file },
             file.name,
-            report,
           );
-          stored = shrunk.file;
-          report(
-            `Shrunk to ${sizeText(shrunk.after)} — saving it…`,
-            null,
-          );
-          toast.success(
-            `Shrunk to ${shrunk.height}p — ${sizeText(
-              shrunk.after,
-            )} instead of ${sizeText(shrunk.before)}.`,
-          );
+          if (!verdict.needed) {
+            report(`${verdict.reason} — saving it as it is.`, null);
+            toast.info(`${verdict.reason} — no need to shrink it.`);
+          } else if (!canShrinkVideo()) {
+            report(
+              `${verdict.reason}. This browser cannot shrink it, so it is saved as it is.`,
+              null,
+            );
+          } else {
+            // Said before it starts, not after: this takes minutes.
+            toast.info(
+              `“${file.name}” is ${sizeText(
+                file.size,
+              )} — shrinking it to 1080p now so it plays smoothly. Keep this tab open until it finishes.`,
+              { duration: 15000 },
+            );
+            report(
+              `Shrinking ${sizeText(file.size)} to 1080p — keep this tab open…`,
+              null,
+            );
+            const shrunk = await shrinkVideo(
+              { kind: "blob", blob: file },
+              file.name,
+              report,
+            );
+            stored = shrunk.file;
+            report(`Shrunk to ${sizeText(shrunk.after)} — saving it…`, null);
+            toast.success(
+              `Shrunk to ${shrunk.height}p — ${sizeText(
+                shrunk.after,
+              )} instead of ${sizeText(shrunk.before)}.`,
+            );
+          }
         } catch (error) {
           console.error("Shrinking failed:", error);
           toast.warning(
@@ -1333,9 +1359,8 @@ export default function MediaVault() {
       return;
     }
     // Loaded on demand: the converter is large and most visits never shrink.
-    const { canShrinkVideo, shrinkVideo, sizeText } = await import(
-      "@/lib/shrink-video"
-    );
+    const { canShrinkVideo, checkShrinkVideo, shrinkVideo, sizeText } =
+      await import("@/lib/shrink-video");
     if (!canShrinkVideo()) {
       toast.error(
         "This browser cannot convert video. Try Safari, Chrome or Edge on a computer.",
@@ -1355,6 +1380,19 @@ export default function MediaVault() {
       if (!resolved?.url) {
         throw new Error("Could not read that file from Google Drive.");
       }
+
+      // Asking for a shrink is not a reason to re-encode something that is
+      // already fine; say so instead of spending several minutes on it.
+      const verdict = await checkShrinkVideo(
+        { kind: "url", url: resolved.url },
+        item.title,
+      );
+      if (!verdict.needed) {
+        job.succeed(`${verdict.reason} — nothing to do.`);
+        toast.info(`${verdict.reason} — no need to shrink it.`);
+        return;
+      }
+      report("Shrinking to 1080p…", null);
       const shrunk = await shrinkVideo(
         { kind: "url", url: resolved.url },
         item.title,
@@ -2211,13 +2249,15 @@ export default function MediaVault() {
               file.size >= MAX_LINK_BYTES && (
                 <div className="flex flex-col gap-1 rounded-lg border border-gold/40 bg-gold/10 px-3 py-2 text-xs text-muted-foreground">
                   <p className="font-medium text-foreground">
-                    This clip is {megabytes(file.size)} — it will be shrunk to
-                    1080p on its way in, so it plays smoothly.
+                    This clip is {megabytes(file.size)}. It is checked on the
+                    way in, and shrunk to 1080p only if it is too heavy to play
+                    smoothly.
                   </p>
                   <p>
-                    Shrinking happens on this device, so keep this tab open
-                    until the bar in the corner finishes. The smaller file is
-                    what gets saved, so the vault uses less space, not more.
+                    If it does need shrinking, that happens on this device, so
+                    keep this tab open until the bar in the corner finishes.
+                    The smaller file is what gets saved, so the vault uses less
+                    space, not more.
                   </p>
                 </div>
               )}
@@ -2536,10 +2576,11 @@ export default function MediaVault() {
           <p className="flex items-start gap-x-2 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
             <Info className="mt-0.5 size-3.5 shrink-0" />
             <span className="min-w-0 flex-1">
-              A video of 250 MB or more is shrunk to 1080p as it is added, so it
-              plays smoothly — whether it was uploaded here or sent up to Drive
-              first. That runs in this tab: keep it open until the bar in the
-              corner finishes.
+              A video of 250 MB or more is checked as it is added — whether it
+              was uploaded here or sent up to Drive first — and shrunk to 1080p
+              only if it is too heavy to play smoothly. Anything already fine
+              is added untouched. When shrinking is needed it runs in this tab,
+              so keep it open until the bar in the corner finishes.
             </span>
           </p>
 
