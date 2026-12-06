@@ -88,6 +88,13 @@ export function sizeText(bytes: number): string {
 export interface VideoVerdict {
   /** True only when shrinking would genuinely make playback smoother. */
   needed: boolean;
+  /**
+   * False when the clip could not be read at all.
+   *
+   * Then `needed` means nothing: the file still has to be converted, because
+   * nobody knows whether it plays. Callers must not treat it as "no need".
+   */
+  inspected: boolean;
   width: number;
   height: number;
   /** Average bitrate in bits per second; 0 when it could not be read. */
@@ -120,6 +127,7 @@ export async function checkShrinkVideo(
     if (!track) {
       return {
         needed: false,
+        inspected: true,
         width: 0,
         height: 0,
         bitrate: 0,
@@ -135,6 +143,7 @@ export async function checkShrinkVideo(
     if (height > TARGET_HEIGHT) {
       return {
         needed: true,
+        inspected: true,
         width,
         height,
         bitrate: 0,
@@ -155,6 +164,7 @@ export async function checkShrinkVideo(
     if (bitrate > SMOOTH_BITRATE) {
       return {
         needed: true,
+        inspected: true,
         width,
         height,
         bitrate,
@@ -165,6 +175,7 @@ export async function checkShrinkVideo(
     const label = height ? `${height}p` : "This video";
     return {
       needed: false,
+      inspected: true,
       width,
       height,
       bitrate,
@@ -174,12 +185,21 @@ export async function checkShrinkVideo(
     };
   } catch (error) {
     console.warn("Could not inspect video:", error);
+    // Saying "no need to shrink" here was a lie: nothing was read, so nothing
+    // is known. The caller converts it instead, and the reason carries the
+    // error so a container this reader chokes on is visible.
+    const detail = (error instanceof Error ? error.message : String(error ?? ""))
+      .trim()
+      .slice(0, 120);
     return {
       needed: false,
+      inspected: false,
       width: 0,
       height: 0,
       bitrate: 0,
-      reason: `“${name}” could not be read here, so it is left exactly as it is`,
+      reason: `“${name}” could not be inspected on this device${
+        detail ? ` (${detail})` : ""
+      }`,
     };
   } finally {
     await input.dispose();
@@ -205,6 +225,33 @@ async function canDecodeTrack(track: unknown): Promise<boolean> {
   } catch {
     return true;
   }
+}
+
+/**
+ * Convert a file this app's own reader cannot open.
+ *
+ * ffmpeg's WebAssembly build understands containers mediabunny rejects, so it
+ * is the last resort. Nothing is known about the clip yet — the software
+ * converter asks ffmpeg for its length itself and produces 1080p.
+ */
+async function shrinkUnreadable(
+  file: Blob,
+  name: string,
+  report: ShrinkReport,
+): Promise<ShrunkVideo> {
+  const shrunk = await shrinkInSoftware(file, {
+    name,
+    height: TARGET_HEIGHT,
+    durationSeconds: 0,
+    report,
+  });
+  return {
+    file: shrunk.file,
+    before: file.size,
+    after: shrunk.after,
+    width: 0,
+    height: TARGET_HEIGHT,
+  };
 }
 
 /** How long the clip is, for the software estimate. 0 when it cannot be read. */
@@ -245,7 +292,18 @@ export async function shrinkVideo(
   });
 
   try {
-    const track = await input.getPrimaryVideoTrack();
+    const track = await input
+      .getPrimaryVideoTrack()
+      .catch((error: unknown) => {
+        // The reader cannot open this container at all. ffmpeg usually can, so
+        // a file in hand is converted there instead of giving up.
+        if (source.kind === "blob") return "unreadable" as const;
+        throw error;
+      });
+    if (track === "unreadable") {
+      if (source.kind !== "blob") throw new Error(undecodableMessage(name));
+      return await shrinkUnreadable(source.blob, name, report);
+    }
     if (!track) throw new Error("There is no video inside that file.");
 
     const sourceWidth = await track.getDisplayWidth();

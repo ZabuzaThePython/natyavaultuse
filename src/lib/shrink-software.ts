@@ -99,33 +99,36 @@ export async function shrinkInSoftware(
   const { name, durationSeconds, report } = options;
   const height = Math.min(TARGET_HEIGHT, options.height || TARGET_HEIGHT);
 
-  // Refuse the clips that cannot finish, before spending an hour finding out.
-  const expectedBytes =
-    durationSeconds > 0
-      ? (durationSeconds * (TARGET_BITRATE + TARGET_AUDIO_BITRATE)) / 8
-      : 0;
-  if (expectedBytes > MAX_OUTPUT_BYTES) {
-    throw new Error(
-      `“${name}” is about ${Math.round(
-        durationSeconds / 60,
-      )} minutes long, which would take hours of software conversion and more memory than a browser has. Shrink it on a device that can play it, or convert it to H.264 first (HandBrake does it free on Windows).`,
-    );
-  }
-
-  const estimate = softwareShrinkSeconds(height, durationSeconds);
-  report(
-    `This device cannot decode HEVC, so it is being converted in software — ${
-      estimate > 0 ? softwareShrinkTimeText(estimate) : "this takes a while"
-    }. You can keep using the app; leave this tab open.`,
-    null,
-  );
-
   const run = chain.then(() =>
     convert(file, name, height, durationSeconds, report),
   );
   // A failure must not poison the queue for the next clip.
   chain = run.catch(() => undefined);
   return run;
+}
+
+/**
+ * Ask ffmpeg how long the clip is.
+ *
+ * `-i` with no output writes the stream list to the log and exits non-zero,
+ * which is the cheapest way to ask without a separate ffprobe binary.
+ */
+async function probeDuration(ffmpeg: FFmpeg, path: string): Promise<number> {
+  let log = "";
+  const onLog = ({ message }: { message: string }) => {
+    log += `${message}\n`;
+  };
+  ffmpeg.on("log", onLog);
+  try {
+    await ffmpeg.exec(["-i", path]).catch(() => undefined);
+  } finally {
+    ffmpeg.off("log", onLog);
+  }
+  const match = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(log);
+  if (!match) return 0;
+  return (
+    Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3])
+  );
 }
 
 /** The extension on a file name, so ffmpeg can sniff the container. */
@@ -159,7 +162,11 @@ async function convert(
     mountPoint,
   );
 
-  const total = durationSeconds > 0 ? softwareShrinkSeconds(height, durationSeconds) : 0;
+  // How long the whole job is expected to take. Known once the source has been
+  // read; a clip this app could not inspect has no length until ffmpeg reports
+  // its own, so it starts at zero and is filled in below.
+  let total = 0;
+
   const onProgress = ({ progress }: { progress: number }) => {
     if (!Number.isFinite(progress)) return;
     const fraction = Math.min(1, Math.max(0, progress));
@@ -178,6 +185,30 @@ async function convert(
   ffmpeg.on("progress", onProgress);
 
   try {
+    const seconds =
+      durationSeconds > 0
+        ? durationSeconds
+        : await probeDuration(ffmpeg, `${mountPoint}/${inputName}`);
+
+    // Refuse the clips that cannot finish, before spending an hour finding out.
+    const expectedBytes =
+      seconds > 0 ? (seconds * (TARGET_BITRATE + TARGET_AUDIO_BITRATE)) / 8 : 0;
+    if (expectedBytes > MAX_OUTPUT_BYTES) {
+      throw new Error(
+        `“${name}” is about ${Math.round(
+          seconds / 60,
+        )} minutes long, which would take hours of software conversion and more memory than a browser has. Shrink it on a device that can play it, or convert it to H.264 first (HandBrake does it free on Windows).`,
+      );
+    }
+
+    total = softwareShrinkSeconds(height, seconds);
+    report(
+      `This device cannot decode this clip directly, so it is converting it in software — ${
+        total > 0 ? softwareShrinkTimeText(total) : "this takes a while"
+      }. You can keep using the app; leave this tab open.`,
+      null,
+    );
+
     const code = await ffmpeg.exec([
       "-i",
       `${mountPoint}/${inputName}`,

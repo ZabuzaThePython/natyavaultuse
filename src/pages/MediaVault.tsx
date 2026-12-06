@@ -1280,7 +1280,9 @@ export default function MediaVault() {
             { kind: "blob", blob: file },
             file.name,
           );
-          if (!verdict.needed) {
+          // "Not inspected" is not "fine": nothing was read, so the clip is
+          // converted rather than assumed playable and saved untouched.
+          if (verdict.inspected && !verdict.needed) {
             report(`${verdict.reason} — saving it as it is.`, null);
             toast.info(`${verdict.reason} — no need to shrink it.`);
           } else if (!canShrinkVideo()) {
@@ -1291,13 +1293,17 @@ export default function MediaVault() {
           } else {
             // Said before it starts, not after: this takes minutes.
             toast.info(
-              `“${file.name}” is ${sizeText(
-                file.size,
-              )} — shrinking it to 1080p now so it plays smoothly. Keep this tab open until it finishes.`,
+              verdict.inspected
+                ? `“${file.name}” is ${sizeText(
+                    file.size,
+                  )} — shrinking it to 1080p now so it plays smoothly. Keep this tab open until it finishes.`
+                : `${verdict.reason}. Converting it to 1080p in software so it plays everywhere — this can take a while, so keep this tab open.`,
               { duration: 15000 },
             );
             report(
-              `Shrinking ${sizeText(file.size)} to 1080p — keep this tab open…`,
+              verdict.inspected
+                ? `Shrinking ${sizeText(file.size)} to 1080p — keep this tab open…`
+                : `${verdict.reason} — converting it here…`,
               null,
             );
             const shrunk = await shrinkVideo(
@@ -1397,6 +1403,14 @@ export default function MediaVault() {
         { kind: "url", url: resolved.url },
         item.title,
       );
+      if (!verdict.inspected) {
+        // A Drive URL cannot take the software route (the bytes would have to
+        // come through the page first), so say what does work.
+        job.fail(
+          `${verdict.reason}. Download the clip and add it with “Add media” — a file on this device can be converted in software.`,
+        );
+        return;
+      }
       if (!verdict.needed) {
         job.succeed(`${verdict.reason} — nothing to do.`);
         toast.info(`${verdict.reason} — no need to shrink it.`);
