@@ -14,7 +14,8 @@
  * The one hard limit is decoding: a browser can only shrink a format it can
  * read. Safari on Apple hardware decodes HEVC in hardware; Chrome and Edge need
  * the platform's HEVC support (on Windows, the HEVC Video Extensions). Where
- * that is missing, the conversion reports why instead of failing silently.
+ * that is missing the conversion is handed to `lib/shrink-software`, which
+ * carries its own decoder and is slow but needs nothing installed.
  */
 import {
   ALL_FORMATS,
@@ -27,6 +28,7 @@ import {
   Quality,
   UrlSource,
 } from "mediabunny";
+import { shrinkInSoftware } from "./shrink-software";
 
 /** 1080p at 4 Mbps: a sixth of a 4K phone clip, comfortably inside the pipe. */
 const TARGET_HEIGHT = 1080;
@@ -190,6 +192,32 @@ function undecodableMessage(name: string): string {
 }
 
 /**
+ * Whether this browser can decode the track at all.
+ *
+ * mediabunny asks the browser's own decoder. When it cannot answer, assume it
+ * can: the conversion attempt then reports the truth for the video's codec.
+ */
+async function canDecodeTrack(track: unknown): Promise<boolean> {
+  const candidate = track as { canDecode?: () => Promise<boolean> };
+  if (typeof candidate.canDecode !== "function") return true;
+  try {
+    return await candidate.canDecode();
+  } catch {
+    return true;
+  }
+}
+
+/** How long the clip is, for the software estimate. 0 when it cannot be read. */
+async function durationOf(input: Input): Promise<number> {
+  try {
+    const seconds = await input.computeDuration();
+    return Number.isFinite(seconds) ? seconds : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
  * Re-encode a video at 1080p / 4 Mbps.
  *
  * Rejects with a message written for the person watching, so the caller can
@@ -229,6 +257,34 @@ export async function shrinkVideo(
         ? Math.round((sourceWidth * height) / sourceHeight)
         : 0;
 
+    /**
+     * Fall back to the software converter.
+     *
+     * Only a file in hand can take this route: the bytes are read from the File
+     * on demand, while a Drive URL would have to be downloaded into memory
+     * first. Nothing is written until the smaller file exists, so a failure
+     * here leaves the clip exactly as it was.
+     */
+    const convertInSoftware = async (): Promise<ShrunkVideo> => {
+      if (source.kind !== "blob") throw new Error(undecodableMessage(name));
+      const shrunk = await shrinkInSoftware(source.blob, {
+        name,
+        height,
+        durationSeconds: await durationOf(input),
+        report,
+      });
+      return {
+        file: shrunk.file,
+        before: source.blob.size,
+        after: shrunk.after,
+        width,
+        height,
+      };
+    };
+
+    // No decoder here means the chunked path cannot even start.
+    if (!(await canDecodeTrack(track))) return await convertInSoftware();
+
     const output = new Output({
       // Fast start puts the index at the front, so playback begins at once.
       format: new Mp4OutputFormat({ fastStart: "in-memory" }),
@@ -250,12 +306,15 @@ export async function shrinkVideo(
 
     if (!conversion.isValid) {
       const reasons = conversion.discardedTracks.map((entry) => entry.reason);
+      // A codec the browser cannot decode is the one case the software
+      // converter can still rescue.
+      if (reasons.includes("undecodable_source_codec")) {
+        return await convertInSoftware();
+      }
       throw new Error(
-        reasons.includes("undecodable_source_codec")
-          ? undecodableMessage(name)
-          : `This video cannot be converted here (${
-              reasons.join(", ") || "unsupported format"
-            }).`,
+        `This video cannot be converted here (${
+          reasons.join(", ") || "unsupported format"
+        }).`,
       );
     }
 

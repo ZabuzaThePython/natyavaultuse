@@ -89,7 +89,7 @@ let engine: Promise<FFmpeg> | null = null;
  * is converted and reused afterwards. A failed load is forgotten, so a retry
  * after a dropped connection tries again instead of reusing the rejection.
  */
-function engineFor(report: LinkReport): Promise<FFmpeg> {
+export function ffmpegEngine(report: LinkReport): Promise<FFmpeg> {
   if (engine === null) {
     engine = (async () => {
       report("Loading the video engine (about 30 MB, first time only)…", null);
@@ -283,7 +283,7 @@ async function remuxToMov(
   inputName: string,
   report: LinkReport,
 ): Promise<Blob> {
-  const ffmpeg = await engineFor(report);
+  const ffmpeg = await ffmpegEngine(report);
   const outputName = "converted.mov";
 
   await ffmpeg.writeFile(inputName, bytes);
