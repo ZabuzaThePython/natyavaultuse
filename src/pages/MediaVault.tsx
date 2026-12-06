@@ -1051,9 +1051,17 @@ export default function MediaVault() {
     title: string,
     kind: MediaKind,
     report?: (message: string, fraction: number | null) => void,
-  ) => {
+    /** The folder it belongs in; defaults to the one picked in the dialog. */
+    folderId?: string | null,
+  ): Promise<{ driveFileId?: string }> => {
     const mimeType =
       chosen.type || (kind === "audio" ? "audio/*" : "video/*");
+    const targetFolder =
+      folderId === undefined
+        ? form.folderId === ROOT
+          ? null
+          : form.folderId
+        : folderId;
 
     // Every account stores in its own Drive when connected; the helper falls
     // back to this browser only when the file fits there.
@@ -1079,13 +1087,13 @@ export default function MediaVault() {
       toast.success(
         `${kind === "audio" ? "Track" : "Clip"} added to the class vault — everyone can play it.`,
       );
-      return;
+      return { driveFileId: stored.driveFileId };
     }
 
     addMedia({
       kind,
       title,
-      folderId: form.folderId === ROOT ? null : form.folderId,
+      folderId: targetFolder,
       // Username identifies the account throughout the app (logs, folders,
       // leaderboard), so use the whole account name here too.
       performer: currentName,
@@ -1114,6 +1122,7 @@ export default function MediaVault() {
         `${kind === "audio" ? "Track" : "Clip"} added to this device's vault.`,
       );
     }
+    return { driveFileId: stored.driveFileId };
   };
 
   /**
@@ -1400,7 +1409,15 @@ export default function MediaVault() {
       );
 
       report("Saving the smaller file…", null);
-      await publishUpload(shrunk.file, item.title, "video", report);
+      // Its own folder, not the one left over in the upload dialog: shrinking a
+      // clip must not move it to the top level.
+      const published = await publishUpload(
+        shrunk.file,
+        item.title,
+        "video",
+        report,
+        item.folderId ?? null,
+      );
 
       // Only now is the old clip expendable.
       if (item.sharedId) {
@@ -1436,6 +1453,29 @@ export default function MediaVault() {
           );
           return;
         }
+      }
+
+      // A class clip is published as a shared row, and shared rows have no
+      // folder — so the row that lives in the folder is recreated for the new
+      // file. A clip that only ever lived here was written straight into its
+      // folder above, so this does nothing for it.
+      if (
+        item.folderId &&
+        published.driveFileId &&
+        !vault.media.some((m) => m.driveFileId === published.driveFileId)
+      ) {
+        addMedia({
+          kind: "video",
+          title: item.title,
+          folderId: item.folderId,
+          performer: item.performer,
+          uploadedBy: item.uploadedBy,
+          date: item.date,
+          src: `drive:${published.driveFileId}`,
+          storage: "drive",
+          mimeType: "video/mp4",
+          driveFileId: published.driveFileId,
+        });
       }
 
       job.succeed(
