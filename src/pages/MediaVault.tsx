@@ -44,6 +44,7 @@ import {
   MAX_LINK_BYTES,
   playableVideoFile,
 } from "@/lib/link-video";
+import { explainRefusedRead } from "@/lib/media-error";
 import { startMediaJob } from "@/lib/media-jobs";
 import { useStudioName } from "@/lib/studios";
 import { vaultItems, type VaultItem } from "@/lib/vault-shared";
@@ -1488,13 +1489,13 @@ export default function MediaVault() {
       );
     } catch (error) {
       console.error("Shrink failed:", error);
-      job.fail(
-        error instanceof Error ? error.message : "Could not shrink that video.",
-      );
-      toast.error(
-        error instanceof Error ? error.message : "Could not shrink that video.",
-        { duration: 12000 },
-      );
+      const raw =
+        error instanceof Error ? error.message : "Could not shrink that video.";
+      // "Error fetching …: 403 Forbidden" is Drive refusing the read, not a
+      // broken clip — say what that means and when it clears.
+      const reason = explainRefusedRead(raw) ?? raw;
+      job.fail(reason);
+      toast.error(reason, { duration: 15000 });
     }
   };
 

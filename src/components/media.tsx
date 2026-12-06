@@ -8,6 +8,10 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useResolvedMediaSrc } from "@/lib/drive-url";
+import {
+  explainPlaybackFailure,
+  type PlaybackProblem,
+} from "@/lib/media-error";
 import { youtubeEmbedUrl, youtubeThumbUrl } from "@/lib/youtube";
 import { cn } from "@/lib/utils";
 import {
@@ -276,10 +280,28 @@ function VideoFrame({
     code: number | null;
   } | null>(null);
   const failed = failure?.src === src;
+  // The element's own code only says "I could not play this". Asking the source
+  // is what separates a codec the browser lacks from storage refusing the file
+  // — an exhausted Drive download limit used to be reported as bad HEVC.
+  const [found, setFound] = useState<{
+    src: string;
+    problem: PlaybackProblem;
+  } | null>(null);
   // MEDIA_ERR_DECODE (3) and MEDIA_ERR_SRC_NOT_SUPPORTED (4) mean the bytes
   // arrived but this browser cannot decode them — which for this app almost
   // always means a phone's HEVC QuickTime clip opened in Chrome.
   const codecProblem = failure?.code === 3 || failure?.code === 4;
+
+  useEffect(() => {
+    if (!failure) return;
+    let live = true;
+    void explainPlaybackFailure(failure.src).then((result) => {
+      if (live) setFound({ src: failure.src, problem: result });
+    });
+    return () => {
+      live = false;
+    };
+  }, [failure]);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -321,24 +343,59 @@ function VideoFrame({
   }
 
   if (failed || !src) {
+    // Storage that refused the file is reported as itself, not as a codec
+    // problem: the fix for the two is completely different.
+    const answer = found?.src === src ? found.problem : null;
+    const checking = failed && answer === null;
+    const storageProblem = answer && answer.kind !== "served" ? answer : null;
     return (
       <div className="flex aspect-video flex-col items-center justify-center gap-2 rounded-lg bg-muted px-6 text-center">
-        <AlertTriangle className="size-5 text-muted-foreground" />
-        {codecProblem ? (
+        {checking ? (
           <>
+            <Loader2 className="size-5 animate-spin text-muted-foreground" />
+            <p className="text-sm font-medium">Checking why this clip won’t play…</p>
+          </>
+        ) : storageProblem ? (
+          <>
+            <AlertTriangle className="size-5 text-muted-foreground" />
             <p className="text-sm font-medium">
-              This browser can’t decode this clip
+              {storageProblem.kind === "quota"
+                ? "Google Drive is not serving this file at the moment"
+                : storageProblem.kind === "missing"
+                  ? "This clip is no longer in Google Drive"
+                  : storageProblem.kind === "expired"
+                    ? "This play link has expired"
+                    : storageProblem.kind === "permission"
+                      ? "Google Drive would not hand this clip over"
+                      : "This clip could not be loaded"}
             </p>
             <p className="max-w-sm text-xs text-muted-foreground">
-              It is a QuickTime file with HEVC video, which Chrome and Edge
-              cannot play — Safari can. Re-export it as an H.264 MP4 to watch it
-              anywhere.
+              {storageProblem.message}
             </p>
           </>
         ) : (
-          <p className="text-sm text-muted-foreground">
-            This clip could not load. Check your connection and try again.
-          </p>
+          <>
+            <AlertTriangle className="size-5 text-muted-foreground" />
+            {codecProblem ? (
+              <>
+                <p className="text-sm font-medium">
+                  This browser can’t decode this clip
+                </p>
+                <p className="max-w-sm text-xs text-muted-foreground">
+                  The file arrives fine, but it is a QuickTime clip with HEVC
+                  video, which this browser cannot read. Safari plays it on an
+                  Apple device; on Windows, Chrome and Edge need the HEVC Video
+                  Extensions from the Microsoft Store. Shrinking it from a
+                  device that can play it saves a 1080p copy that works
+                  everywhere.
+                </p>
+              </>
+            ) : (
+              <p className="text-sm text-muted-foreground">
+                This clip could not load. Check your connection and try again.
+              </p>
+            )}
+          </>
         )}
       </div>
     );
