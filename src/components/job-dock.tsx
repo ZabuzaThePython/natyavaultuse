@@ -93,8 +93,8 @@ function JobCard({ job }: { job: MediaJob }) {
             />
           </div>
           <p className="mt-1.5 text-[10px] leading-snug text-muted-foreground">
-            Keep this tab open until it finishes — this runs on your device, not
-            in the cloud.
+            Keep this tab open and on screen — switching apps or locking the
+            phone pauses it. The screen stays awake while it runs.
           </p>
         </>
       )}

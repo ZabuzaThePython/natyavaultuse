@@ -2295,7 +2295,8 @@ export default function MediaVault() {
                   </p>
                   <p>
                     If it does need shrinking, that happens on this device, so
-                    keep this tab open until the bar in the corner finishes.
+                    keep this tab open and on screen until the bar in the corner
+                    finishes — the screen is held awake so it does not lock.
                     The smaller file is what gets saved, so the vault uses less
                     space, not more.
                   </p>
@@ -2679,8 +2680,10 @@ export default function MediaVault() {
               connection. The smaller file replaces the original: the 4K
               original is deleted from Google Drive once the new one is saved,
               so you end up with less space used, never more. It runs in this
-              tab, so keep it open — the progress bar in the corner keeps
-              counting even if you go to another page.
+              tab, so keep it open and on screen: switching apps or locking the
+              phone pauses it, and the screen is held awake so that does not
+              happen by itself. The corner bar keeps counting even if you move
+              to another page here.
             </DialogDescription>
           </DialogHeader>
 

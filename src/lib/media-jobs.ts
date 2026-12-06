@@ -56,9 +56,10 @@ function publish() {
   snapshot = [...jobs.values()];
   for (const listener of listeners) listener();
 
-  // A closed tab loses the conversion, so ask first while anything runs.
   if (typeof window === "undefined") return;
   const running = snapshot.some((job) => job.state === "running");
+
+  // A closed tab loses the conversion, so ask first while anything runs.
   if (running && !unloadBound) {
     window.addEventListener("beforeunload", warnBeforeLeaving);
     unloadBound = true;
@@ -66,6 +67,115 @@ function publish() {
     window.removeEventListener("beforeunload", warnBeforeLeaving);
     unloadBound = false;
   }
+
+  // A phone that dims and locks suspends the page, and a suspended page cannot
+  // encode. Holding the screen on is what keeps a long shrink going.
+  if (running) {
+    watchVisibility();
+    void holdScreenAwake();
+  } else {
+    void releaseScreenAwake();
+  }
+}
+
+/** The small part of the Screen Wake Lock API this app uses. */
+interface WakeLockSentinelLike {
+  release: () => Promise<void>;
+  addEventListener: (type: "release", listener: () => void) => void;
+}
+
+let wakeLock: WakeLockSentinelLike | null = null;
+let watchingVisibility = false;
+
+function wakeLockApi() {
+  if (typeof navigator === "undefined") return null;
+  const api = (
+    navigator as Navigator & {
+      wakeLock?: { request: (type: "screen") => Promise<WakeLockSentinelLike> };
+    }
+  ).wakeLock;
+  return api ?? null;
+}
+
+async function holdScreenAwake() {
+  const api = wakeLockApi();
+  if (!api || wakeLock !== null) return;
+  // A hidden page is not allowed to hold the lock, so asking would only throw.
+  if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+    return;
+  }
+  try {
+    const sentinel = await api.request("screen");
+    wakeLock = sentinel;
+    // The browser drops the lock on its own when the page is hidden or the
+    // screen is turned off; forgetting it here lets the next job take it again.
+    sentinel.addEventListener("release", () => {
+      wakeLock = null;
+    });
+  } catch {
+    // Not supported, or refused (low battery, no permission): the work still
+    // runs, the screen is simply allowed to dim.
+  }
+}
+
+async function releaseScreenAwake() {
+  const held = wakeLock;
+  wakeLock = null;
+  if (!held) return;
+  try {
+    await held.release();
+  } catch {
+    // Already released by the browser.
+  }
+}
+
+function watchVisibility() {
+  if (watchingVisibility || typeof document === "undefined") return;
+  watchingVisibility = true;
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    // Coming back to the tab takes the lock again, so the screen does not dim
+    // straight away and suspend the encode a second time.
+    if (snapshot.some((job) => job.state === "running")) {
+      void holdScreenAwake();
+    }
+  });
+}
+
+/**
+ * Say a long job finished while the app was out of sight.
+ *
+ * The corner card can only be seen when the app is on screen, so a conversion
+ * that ends while the person is in another app sends a notification instead —
+ * one of the things an installed app can do that a browser tab cannot.
+ */
+function announce(job: MediaJob, body: string) {
+  if (typeof Notification === "undefined") return;
+  if (Notification.permission !== "granted") return;
+  if (typeof document === "undefined" || !document.hidden) return;
+
+  const options = {
+    body,
+    icon: "/icons/icon-192.png",
+    tag: `media-job-${job.id}`,
+  };
+  const container =
+    typeof navigator !== "undefined" && "serviceWorker" in navigator
+      ? navigator.serviceWorker
+      : null;
+  if (!container) {
+    new Notification(job.title, options);
+    return;
+  }
+  void container
+    .getRegistration()
+    .then((registration) => {
+      if (registration) void registration.showNotification(job.title, options);
+      else new Notification(job.title, options);
+    })
+    .catch(() => {
+      // No notification is better than an error on a finished job.
+    });
 }
 
 function warnBeforeLeaving(event: BeforeUnloadEvent) {
@@ -126,6 +236,7 @@ export function startMediaJob(init: {
   publish();
 
   let settled = false;
+  const startedAt = Date.now();
   let lastAt = Date.now();
   let timer: number | null = null;
   let pending: {
@@ -168,6 +279,21 @@ export function startMediaJob(init: {
       ...(state === "done" ? { fraction: 1 } : {}),
     });
     publish();
+
+    // Only worth a notification when it took a while: a 20-second upload that
+    // ends while you glance away does not need to buzz your phone.
+    if (Date.now() - startedAt > 20_000) {
+      const done = jobs.get(id);
+      if (done) {
+        announce(
+          done,
+          state === "done"
+            ? (note ?? done.message)
+            : `Stopped: ${note ?? done.message}`,
+        );
+      }
+    }
+
     // A finished job clears itself. A failure stays until it is read and
     // dismissed, so the reason is not missed.
     if (state === "done" && typeof window !== "undefined") {
