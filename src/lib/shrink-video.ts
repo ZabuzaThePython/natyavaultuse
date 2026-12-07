@@ -28,7 +28,7 @@ import {
   Quality,
   UrlSource,
 } from "mediabunny";
-import { shrinkInSoftware } from "./shrink-software";
+import { assertSoftwareSizeOk, shrinkInSoftware } from "./shrink-software";
 
 /** 1080p at 4 Mbps: a sixth of a 4K phone clip, comfortably inside the pipe. */
 const TARGET_HEIGHT = 1080;
@@ -206,9 +206,41 @@ export async function checkShrinkVideo(
   }
 }
 
-/** Why a clip could not be read on this machine, in words that help. */
-function undecodableMessage(name: string): string {
-  return `“${name}” is in a video format this computer cannot decode. Shrinking has to read the video first, so it cannot run here — Safari on a Mac or iPhone can do it, and so can Chrome or Edge on a machine with HEVC support installed.`;
+/**
+ * Pull a Drive clip into the page.
+ *
+ * ffmpeg's WebAssembly build can only read a file that sits on its own virtual
+ * disk, so a clip from Drive is downloaded once and then read back from disk as
+ * it converts — it is never copied into the WebAssembly heap, which is what
+ * makes a multi-gigabyte clip possible at all.
+ */
+async function downloadSource(
+  url: string,
+  name: string,
+  report: ShrinkReport,
+): Promise<Blob> {
+  report(`Downloading “${name}” from Google Drive…`, null);
+  let response: Response;
+  try {
+    response = await fetch(url);
+  } catch {
+    throw new Error(
+      `“${name}” could not be downloaded from Google Drive. Check the connection and try again.`,
+    );
+  }
+  if (!response.ok) {
+    throw new Error(
+      `Google Drive answered ${response.status} while sending “${name}”.`,
+    );
+  }
+  // `blob()` lets the browser keep a large body on disk rather than in the
+  // JavaScript heap, which is the difference between a 2.8 GB clip working and
+  // the tab running out of memory.
+  const blob = await response.blob();
+  if (blob.size === 0) {
+    throw new Error(`Google Drive sent no video for “${name}”. Try again.`);
+  }
+  return blob;
 }
 
 /**
@@ -235,11 +267,15 @@ async function canDecodeTrack(track: unknown): Promise<boolean> {
  * converter asks ffmpeg for its length itself and produces 1080p.
  */
 async function shrinkUnreadable(
-  file: Blob,
+  source: ShrinkSource,
   name: string,
   report: ShrinkReport,
 ): Promise<ShrunkVideo> {
-  const shrunk = await shrinkInSoftware(file, {
+  const blob =
+    source.kind === "blob"
+      ? source.blob
+      : await downloadSource(source.url, name, report);
+  const shrunk = await shrinkInSoftware(blob, {
     name,
     height: TARGET_HEIGHT,
     durationSeconds: 0,
@@ -247,7 +283,7 @@ async function shrinkUnreadable(
   });
   return {
     file: shrunk.file,
-    before: file.size,
+    before: blob.size,
     after: shrunk.after,
     width: 0,
     height: TARGET_HEIGHT,
@@ -292,17 +328,14 @@ export async function shrinkVideo(
   });
 
   try {
+    // The reader cannot open this container at all. ffmpeg usually can, so the
+    // clip is converted there instead of giving up — a Drive file included,
+    // which is downloaded first.
     const track = await input
       .getPrimaryVideoTrack()
-      .catch((error: unknown) => {
-        // The reader cannot open this container at all. ffmpeg usually can, so
-        // a file in hand is converted there instead of giving up.
-        if (source.kind === "blob") return "unreadable" as const;
-        throw error;
-      });
+      .catch(() => "unreadable" as const);
     if (track === "unreadable") {
-      if (source.kind !== "blob") throw new Error(undecodableMessage(name));
-      return await shrinkUnreadable(source.blob, name, report);
+      return await shrinkUnreadable(source, name, report);
     }
     if (!track) throw new Error("There is no video inside that file.");
 
@@ -318,22 +351,28 @@ export async function shrinkVideo(
     /**
      * Fall back to the software converter.
      *
-     * Only a file in hand can take this route: the bytes are read from the File
-     * on demand, while a Drive URL would have to be downloaded into memory
-     * first. Nothing is written until the smaller file exists, so a failure
-     * here leaves the clip exactly as it was.
+     * A Drive clip takes the same route: the bytes are fetched once, then read
+     * from disk as it converts. Nothing is written until the smaller file
+     * exists, so a failure here leaves the clip exactly as it was.
      */
     const convertInSoftware = async (): Promise<ShrunkVideo> => {
-      if (source.kind !== "blob") throw new Error(undecodableMessage(name));
-      const shrunk = await shrinkInSoftware(source.blob, {
+      const durationSeconds = await durationOf(input);
+      // Said before gigabytes come down, not after: a clip too long for the
+      // browser's memory is refused either way, and asking first is free.
+      assertSoftwareSizeOk(name, durationSeconds);
+      const blob =
+        source.kind === "blob"
+          ? source.blob
+          : await downloadSource(source.url, name, report);
+      const shrunk = await shrinkInSoftware(blob, {
         name,
         height,
-        durationSeconds: await durationOf(input),
+        durationSeconds,
         report,
       });
       return {
         file: shrunk.file,
-        before: source.blob.size,
+        before: blob.size,
         after: shrunk.after,
         width,
         height,

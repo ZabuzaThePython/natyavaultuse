@@ -383,11 +383,10 @@ function VideoFrame({
                 </p>
                 <p className="max-w-sm text-xs text-muted-foreground">
                   The file arrives fine, but it is a QuickTime clip with HEVC
-                  video, which this browser cannot read. Safari plays it on an
-                  Apple device; on Windows, Chrome and Edge need the HEVC Video
-                  Extensions from the Microsoft Store. Shrinking it from a
-                  device that can play it saves a 1080p copy that works
-                  everywhere.
+                  video, which this browser cannot read. Choose Shrink below:
+                  this app converts it here in software, which is slow but
+                  needs nothing installed, and the 1080p copy plays on any
+                  device. Safari on an Apple device can play it as it is.
                 </p>
               </>
             ) : (

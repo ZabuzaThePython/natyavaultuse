@@ -33,6 +33,25 @@ const TARGET_AUDIO_BITRATE = 128_000;
 const SECONDS_PER_VIDEO_SECOND_1080P = 4.2;
 
 /**
+ * Refuse a clip that cannot finish, before an hour of work.
+ *
+ * The length decides it rather than the size on disk: the result is built in
+ * WebAssembly memory, which is 32-bit, so a long clip dies part-way instead of
+ * finishing. Callers use this before downloading a clip, so a refusal costs
+ * nothing.
+ */
+export function assertSoftwareSizeOk(name: string, seconds: number): void {
+  if (!(seconds > 0)) return;
+  const expected = (seconds * (TARGET_BITRATE + TARGET_AUDIO_BITRATE)) / 8;
+  if (expected <= MAX_OUTPUT_BYTES) return;
+  throw new Error(
+    `“${name}” is about ${Math.round(
+      seconds / 60,
+    )} minutes long, which would take hours of software conversion and more memory than a browser has. Shrink it on a device that can play it, or convert it to H.264 first (HandBrake does it free on Windows).`,
+  );
+}
+
+/**
  * Largest result this will attempt.
  *
  * The output is built in WebAssembly memory, and that memory is addressed with
@@ -191,15 +210,7 @@ async function convert(
         : await probeDuration(ffmpeg, `${mountPoint}/${inputName}`);
 
     // Refuse the clips that cannot finish, before spending an hour finding out.
-    const expectedBytes =
-      seconds > 0 ? (seconds * (TARGET_BITRATE + TARGET_AUDIO_BITRATE)) / 8 : 0;
-    if (expectedBytes > MAX_OUTPUT_BYTES) {
-      throw new Error(
-        `“${name}” is about ${Math.round(
-          seconds / 60,
-        )} minutes long, which would take hours of software conversion and more memory than a browser has. Shrink it on a device that can play it, or convert it to H.264 first (HandBrake does it free on Windows).`,
-      );
-    }
+    assertSoftwareSizeOk(name, seconds);
 
     total = softwareShrinkSeconds(height, seconds);
     report(

@@ -573,7 +573,9 @@ export default function MediaVault() {
           { kind: "url", url: resolved.url, size: file.size },
           file.name,
         );
-        if (!verdict.needed) {
+        // "Not inspected" is not "fine": nothing was read, so the clip is
+        // converted rather than assumed playable and added untouched.
+        if (verdict.inspected && !verdict.needed) {
           report(`${verdict.reason} — added as it is.`, null);
           return unchanged;
         }
@@ -637,7 +639,18 @@ export default function MediaVault() {
       };
     } catch (error) {
       console.error("Drive video conversion failed:", error);
-      return unchanged;
+      // Never let a clip that needed converting be added with no word about
+      // it: the note is shown in the toast that follows the import.
+      const reason = (error instanceof Error ? error.message : String(error ?? ""))
+        .trim()
+        .replace(/\.$/, "")
+        .slice(0, 160);
+      return {
+        ...unchanged,
+        note: `“${file.name}” was added as it is${
+          reason ? ` — ${reason}` : ""
+        }. It may not play in Chrome or Edge.`,
+      };
     }
   };
 
@@ -1403,20 +1416,20 @@ export default function MediaVault() {
         { kind: "url", url: resolved.url },
         item.title,
       );
-      if (!verdict.inspected) {
-        // A Drive URL cannot take the software route (the bytes would have to
-        // come through the page first), so say what does work.
-        job.fail(
-          `${verdict.reason}. Download the clip and add it with “Add media” — a file on this device can be converted in software.`,
-        );
-        return;
-      }
-      if (!verdict.needed) {
+      if (verdict.inspected && !verdict.needed) {
         job.succeed(`${verdict.reason} — nothing to do.`);
         toast.info(`${verdict.reason} — no need to shrink it.`);
         return;
       }
-      report("Shrinking to 1080p…", null);
+      // A clip this device cannot read is downloaded and converted in software
+      // rather than sent elsewhere — a Drive file gets the same treatment as a
+      // chosen one, which is the whole point of the slow path.
+      report(
+        verdict.inspected
+          ? "Shrinking to 1080p…"
+          : `${verdict.reason} — downloading it to convert here…`,
+        null,
+      );
       const shrunk = await shrinkVideo(
         { kind: "url", url: resolved.url },
         item.title,
