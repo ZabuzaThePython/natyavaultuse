@@ -140,6 +140,20 @@ async function relayDriveMedia(ctx: ActionCtx, request: Request) {
     const value = upstream.headers.get(name);
     if (value) passthrough.set(name, value);
   }
+  if (!upstream.ok) {
+    // Google's reason — `downloadQuotaExceeded`, `cannotDownloadFile`, … — was
+    // being thrown away, leaving the app and the player able to say only "403".
+    // The difference between a used-up download limit and a permission problem
+    // is the whole answer, so it is passed through.
+    const detail = (await upstream.text().catch(() => "")).slice(0, 600);
+    return new Response(detail || `Drive answered ${upstream.status}`, {
+      status: upstream.status,
+      headers: {
+        ...Object.fromEntries(passthrough),
+        "content-type": "text/plain; charset=utf-8",
+      },
+    });
+  }
   return new Response(upstream.body, {
     status: upstream.status,
     headers: passthrough,

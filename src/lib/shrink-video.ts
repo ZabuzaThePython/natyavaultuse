@@ -206,6 +206,31 @@ export async function checkShrinkVideo(
   }
 }
 
+/** Google's own reason inside an error body, for a message that explains it. */
+function driveReason(body: string): string {
+  const reason =
+    /"reason"\s*:\s*"([^"]+)"/.exec(body)?.[1] ??
+    /"message"\s*:\s*"([^"]+)"/.exec(body)?.[1] ??
+    body;
+  return reason.replace(/\s+/g, " ").trim().slice(0, 140);
+}
+
+/** What a refused Drive read means, and what clears it. */
+function downloadRefused(name: string, status: number, body: string): Error {
+  const detail = driveReason(body);
+  if (/quota/i.test(body)) {
+    return new Error(
+      `Google Drive has used up the download limit for “${name}”, so it will not send the file at the moment. That clears within about a day — or make a copy of the clip in Drive, which starts with a fresh limit, and add that.`,
+    );
+  }
+  if (status === 404) {
+    return new Error(`“${name}” is no longer in Google Drive.`);
+  }
+  return new Error(
+    `Google Drive refused to send “${name}”${detail ? ` (${detail})` : ""}. Download the clip in Drive and add it with “Add media”, which converts the file on this device instead of fetching it.`,
+  );
+}
+
 /**
  * Pull a Drive clip into the page.
  *
@@ -218,25 +243,59 @@ async function downloadSource(
   url: string,
   name: string,
   report: ShrinkReport,
+  knownSize = 0,
 ): Promise<Blob> {
-  report(`Downloading “${name}” from Google Drive…`, null);
-  let response: Response;
-  try {
-    response = await fetch(url);
-  } catch {
+  report(
+    `Downloading “${name}” from Google Drive${
+      knownSize > 0 ? ` (${sizeText(knownSize)})` : ""
+    }…`,
+    null,
+  );
+
+  const attempt = async (range: string | null): Promise<Response | null> => {
+    try {
+      return await fetch(url, range ? { headers: { Range: range } } : {});
+    } catch {
+      return null;
+    }
+  };
+
+  let response = await attempt(null);
+  if (response === null) {
     throw new Error(
       `“${name}” could not be downloaded from Google Drive. Check the connection and try again.`,
     );
   }
-  if (!response.ok) {
-    throw new Error(
-      `Google Drive answered ${response.status} while sending “${name}”.`,
-    );
+
+  // Drive sometimes refuses to hand the whole file over as one response while
+  // serving byte ranges perfectly well — which is how the clip plays in the
+  // player. Asking for the same bytes as a range is the difference between
+  // "added as it is" and a clip that actually gets converted.
+  if (response.status === 403) {
+    const ranged = await attempt("bytes=0-");
+    if (ranged !== null && (ranged.ok || ranged.status === 206)) {
+      response = ranged;
+    } else if (ranged !== null) {
+      response = ranged;
+    }
   }
+
+  if (!response.ok && response.status !== 206) {
+    const body = (await response.text().catch(() => "")).slice(0, 600);
+    throw downloadRefused(name, response.status, body);
+  }
+
   // `blob()` lets the browser keep a large body on disk rather than in the
   // JavaScript heap, which is the difference between a 2.8 GB clip working and
   // the tab running out of memory.
-  const blob = await response.blob();
+  let blob: Blob;
+  try {
+    blob = await response.blob();
+  } catch {
+    throw new Error(
+      `Google Drive stopped sending “${name}” part-way through. Download the clip in Drive and add it with “Add media” instead.`,
+    );
+  }
   if (blob.size === 0) {
     throw new Error(`Google Drive sent no video for “${name}”. Try again.`);
   }
@@ -274,7 +333,7 @@ async function shrinkUnreadable(
   const blob =
     source.kind === "blob"
       ? source.blob
-      : await downloadSource(source.url, name, report);
+      : await downloadSource(source.url, name, report, source.size);
   const shrunk = await shrinkInSoftware(blob, {
     name,
     height: TARGET_HEIGHT,
@@ -363,7 +422,7 @@ export async function shrinkVideo(
       const blob =
         source.kind === "blob"
           ? source.blob
-          : await downloadSource(source.url, name, report);
+          : await downloadSource(source.url, name, report, source.size);
       const shrunk = await shrinkInSoftware(blob, {
         name,
         height,
