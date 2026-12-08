@@ -28,6 +28,7 @@ import {
   Quality,
   UrlSource,
 } from "mediabunny";
+import { MAX_LINK_BYTES } from "./link-video";
 import { assertSoftwareSizeOk, shrinkInSoftware } from "./shrink-software";
 
 /** 1080p at 4 Mbps: a sixth of a 4K phone clip, comfortably inside the pipe. */
@@ -99,6 +100,8 @@ export interface VideoVerdict {
   height: number;
   /** Average bitrate in bits per second; 0 when it could not be read. */
   bitrate: number;
+  /** The codec as mediabunny names it ("hevc", "avc", …); "" when unknown. */
+  codec: string;
   /** A plain-English line for the person, ready to show as-is. */
   reason: string;
 }
@@ -131,12 +134,30 @@ export async function checkShrinkVideo(
         width: 0,
         height: 0,
         bitrate: 0,
+        codec: "",
         reason: `“${name}” has no video inside it`,
       };
     }
 
     const height = (await track.getDisplayHeight()) ?? 0;
     const width = (await track.getDisplayWidth()) ?? 0;
+    const codec = track.codec ?? "";
+
+    // A codec is not a size problem. An HEVC clip plays on an iPhone and a Mac
+    // and shows nothing on a Windows PC without the HEVC extensions, however
+    // small it is — so this is decided first, before any measurement of how
+    // heavy the clip is.
+    if (codec === "hevc") {
+      return {
+        needed: true,
+        inspected: true,
+        width,
+        height,
+        bitrate: 0,
+        codec,
+        reason: `It is HEVC, which Windows PCs and many Android phones cannot play without extra codecs`,
+      };
+    }
 
     // Bigger than 1080p is enough to say so without reading any frames — which
     // also keeps a 2.8 GB file from being downloaded just to measure it.
@@ -147,18 +168,12 @@ export async function checkShrinkVideo(
         width,
         height,
         bitrate: 0,
+        codec,
         reason: `At ${height}p it is bigger than 1080p, so it needs more bandwidth than most connections carry`,
       };
     }
 
-    let bitrate = 0;
-    try {
-      const stats = await track.computePacketStats(120);
-      if (Number.isFinite(stats.averageBitrate)) bitrate = stats.averageBitrate;
-    } catch {
-      // Some containers refuse statistics; the size check below still stands.
-      bitrate = 0;
-    }
+    const bitrate = await averageBitrate(track);
     const mbps = bitrate / 1_000_000;
 
     if (bitrate > SMOOTH_BITRATE) {
@@ -168,6 +183,7 @@ export async function checkShrinkVideo(
         width,
         height,
         bitrate,
+        codec,
         reason: `At ${mbps.toFixed(0)} Mbps it is heavier than a connection can stream smoothly`,
       };
     }
@@ -179,6 +195,7 @@ export async function checkShrinkVideo(
       width,
       height,
       bitrate,
+      codec,
       reason: `${label}${
         bitrate ? ` at ${mbps.toFixed(1)} Mbps` : ""
       } already plays smoothly`,
@@ -197,6 +214,7 @@ export async function checkShrinkVideo(
       width: 0,
       height: 0,
       bitrate: 0,
+      codec: "",
       reason: `“${name}” could not be inspected on this device${
         detail ? ` (${detail})` : ""
       }`,
@@ -204,6 +222,23 @@ export async function checkShrinkVideo(
   } finally {
     await input.dispose();
   }
+}
+
+/**
+ * Whether a clip should be converted on the way into the vault.
+ *
+ * Two different problems lead here, and they are worth different amounts of
+ * work. A codec problem is not about size: an HEVC clip is unplayable on a
+ * Windows PC without the HEVC extensions whatever its size, so it is converted
+ * every time. A bandwidth problem only matters for a big file — a short 4K clip
+ * already streams fine on the machine that made it, and is left alone.
+ */
+export function shouldConvert(verdict: VideoVerdict, bytes: number): boolean {
+  // "Not inspected" is not "fine": nothing was read, so nothing is known.
+  if (!verdict.inspected) return true;
+  if (!verdict.needed) return false;
+  if (verdict.codec === "hevc") return true;
+  return bytes >= MAX_LINK_BYTES;
 }
 
 /** Google's own reason inside an error body, for a message that explains it. */
@@ -300,6 +335,23 @@ async function downloadSource(
     throw new Error(`Google Drive sent no video for “${name}”. Try again.`);
   }
   return blob;
+}
+
+/** Average bitrate in bits per second, or 0 when the container refuses. */
+async function averageBitrate(track: unknown): Promise<number> {
+  const candidate = track as {
+    computePacketStats?: (
+      count: number,
+    ) => Promise<{ averageBitrate: number }>;
+  };
+  if (typeof candidate.computePacketStats !== "function") return 0;
+  try {
+    const stats = await candidate.computePacketStats(120);
+    return Number.isFinite(stats.averageBitrate) ? stats.averageBitrate : 0;
+  } catch {
+    // Some containers refuse statistics; the caller falls back to the target.
+    return 0;
+  }
 }
 
 /**
@@ -407,6 +459,15 @@ export async function shrinkVideo(
         ? Math.round((sourceWidth * height) / sourceHeight)
         : 0;
 
+    // Storage must not grow: an HEVC clip that already sits at 2.5 Mbps is
+    // re-encoded at that same rate rather than pushed up to the 4 Mbps target,
+    // so converting it to H.264 costs pixels, not megabytes.
+    const sourceBitrate = await averageBitrate(track);
+    const targetBitrate =
+      sourceBitrate > 0
+        ? Math.min(TARGET_BITRATE, Math.round(sourceBitrate))
+        : TARGET_BITRATE;
+
     /**
      * Fall back to the software converter.
      *
@@ -418,7 +479,7 @@ export async function shrinkVideo(
       const durationSeconds = await durationOf(input);
       // Said before gigabytes come down, not after: a clip too long for the
       // browser's memory is refused either way, and asking first is free.
-      assertSoftwareSizeOk(name, durationSeconds);
+      assertSoftwareSizeOk(name, durationSeconds, targetBitrate);
       const blob =
         source.kind === "blob"
           ? source.blob
@@ -428,6 +489,7 @@ export async function shrinkVideo(
         height,
         durationSeconds,
         report,
+        bitrate: targetBitrate,
       });
       return {
         file: shrunk.file,
@@ -451,9 +513,12 @@ export async function shrinkVideo(
       input,
       output,
       video: {
+        // Always H.264: converting is mostly done to leave HEVC behind, and a
+        // clip that stays HEVC plays nowhere but Safari.
+        codec: "avc",
         height,
         fit: "contain",
-        quality: new Quality({ bitrate: TARGET_BITRATE }),
+        quality: new Quality({ bitrate: targetBitrate }),
         hardwareAcceleration: "prefer-hardware",
         keyFrameInterval: 2,
       },

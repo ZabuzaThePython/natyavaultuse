@@ -558,57 +558,72 @@ export default function MediaVault() {
       const resolved = await resolveDriveFile({ fileId: file.fileId });
       if (!resolved?.url) return unchanged;
 
-      // 250 MB and up is shrunk in chunks at 1080p: those are the clips that
-      // stall, because playing them needs more bandwidth than the relay can
-      // carry. A file sent up to Drive from another computer lands here just
-      // the same, so it is made smooth on the way in.
-      if (file.size >= MAX_LINK_BYTES) {
-        const { canShrinkVideo, checkShrinkVideo, shrinkVideo, sizeText } =
-          await import("@/lib/shrink-video");
+      // Every video is looked at, not only the big ones: a small HEVC clip is
+      // just as unplayable on a Windows PC, and only the container says so.
+      {
+        const {
+          canShrinkVideo,
+          checkShrinkVideo,
+          shrinkVideo,
+          shouldConvert,
+          sizeText,
+        } = await import("@/lib/shrink-video");
 
-        // A large file is not automatically a slow one. Only a clip that is
-        // above 1080p, or too heavy to stream, is worth re-encoding.
-        report(`Checking whether “${file.name}” needs shrinking…`, null);
+        // A large file is not automatically a slow one, and a small one is not
+        // automatically playable. Both are read out of the container first.
+        report(`Checking whether “${file.name}” needs converting…`, null);
         const verdict = await checkShrinkVideo(
           { kind: "url", url: resolved.url, size: file.size },
           file.name,
         );
         // "Not inspected" is not "fine": nothing was read, so the clip is
         // converted rather than assumed playable and added untouched.
-        if (verdict.inspected && !verdict.needed) {
+        if (shouldConvert(verdict, file.size)) {
+          if (!canShrinkVideo()) {
+            report(
+              `${verdict.reason}. This browser cannot shrink it, so it is added as it is.`,
+              null,
+            );
+            return unchanged;
+          }
+          const hevc = verdict.codec === "hevc";
+          report(
+            hevc
+              ? `Converting HEVC to H.264 so it plays on Windows too…`
+              : `Shrinking “${file.name}” to 1080p…`,
+            null,
+          );
+          const shrunk = await shrinkVideo(
+            { kind: "url", url: resolved.url, size: file.size },
+            file.name,
+            report,
+          );
+          report("Saving the playable copy…", null);
+          const stored = await uploadFileToDrive(
+            shrunk.file,
+            shrunk.file.name,
+            callbacks,
+            classUpload ? vault.classCode : null,
+          );
+          return {
+            driveFileId: stored.fileId,
+            name: shrunk.file.name,
+            mimeType: "video/mp4",
+            size: shrunk.file.size,
+            converted: true,
+            note: `${hevc ? "Converted to H.264" : "Shrunk"} at ${
+              shrunk.height
+            }p — ${sizeText(shrunk.after)} instead of ${sizeText(
+              shrunk.before,
+            )}.`,
+          };
+        }
+        // Big and already fine: reading the whole thing here would blow the
+        // in-memory converter, and there is nothing to gain from it.
+        if (file.size >= MAX_LINK_BYTES) {
           report(`${verdict.reason} — added as it is.`, null);
           return unchanged;
         }
-        if (!canShrinkVideo()) {
-          report(
-            `${verdict.reason}. This browser cannot shrink it, so it is added as it is.`,
-            null,
-          );
-          return unchanged;
-        }
-        report(`Shrinking “${file.name}” to 1080p…`, null);
-        const shrunk = await shrinkVideo(
-          { kind: "url", url: resolved.url, size: file.size },
-          file.name,
-          report,
-        );
-        report("Saving the 1080p copy…", null);
-        const stored = await uploadFileToDrive(
-          shrunk.file,
-          shrunk.file.name,
-          callbacks,
-          classUpload ? vault.classCode : null,
-        );
-        return {
-          driveFileId: stored.fileId,
-          name: shrunk.file.name,
-          mimeType: "video/mp4",
-          size: shrunk.file.size,
-          converted: true,
-          note: `Shrunk to ${shrunk.height}p — ${sizeText(
-            shrunk.after,
-          )} instead of ${sizeText(shrunk.before)}.`,
-        };
       }
 
       report(`Reading “${file.name}”…`, null);
@@ -792,9 +807,9 @@ export default function MediaVault() {
       );
       // Shrinking makes a copy in the archive; the file it came from is still
       // where it was, so say so instead of quietly doubling their storage.
-      if (repaired.converted && file.size >= MAX_LINK_BYTES) {
+      if (repaired.converted) {
         toast.info(
-          "The original large file is still in your Drive — delete it there if you don't need it.",
+          "The original file is still in your Drive — delete it there if you don't need it.",
           { duration: 15000 },
         );
       }
@@ -1279,58 +1294,78 @@ export default function MediaVault() {
       // A clip too big for the in-memory converter is shrunk in chunks instead,
       // so a 4K recording is saved as something that streams smoothly. Nothing
       // is stored until the smaller file exists, so this never uses more space.
-      if (kind === "video" && file.size >= MAX_LINK_BYTES) {
+      if (kind === "video") {
         try {
-          // Loaded on demand: the converter is large and only big uploads use it.
-          const { canShrinkVideo, checkShrinkVideo, shrinkVideo, sizeText } =
-            await import("@/lib/shrink-video");
+          // Loaded on demand: the converter is large and only videos use it.
+          const {
+            canShrinkVideo,
+            checkShrinkVideo,
+            shrinkVideo,
+            shouldConvert,
+            sizeText,
+          } = await import("@/lib/shrink-video");
 
-          // A big file is not automatically a slow one: 1080p at a sane
-          // bitrate already streams, so it is saved untouched instead of being
-          // re-encoded for nothing.
-          report("Checking whether this clip needs shrinking…", null);
+          // A big file is not automatically a slow one — and a small one is not
+          // automatically playable, because HEVC needs a codec a Windows PC may
+          // not have. The container answers both in a few ranged reads.
+          report("Checking whether this clip needs converting…", null);
           const verdict = await checkShrinkVideo(
             { kind: "blob", blob: file },
             file.name,
           );
           // "Not inspected" is not "fine": nothing was read, so the clip is
           // converted rather than assumed playable and saved untouched.
-          if (verdict.inspected && !verdict.needed) {
+          if (shouldConvert(verdict, file.size)) {
+            if (!canShrinkVideo()) {
+              report(
+                `${verdict.reason}. This browser cannot shrink it, so it is saved as it is.`,
+                null,
+              );
+            } else {
+              // Said before it starts, not after: this takes minutes.
+              const hevc = verdict.codec === "hevc";
+              toast.info(
+                hevc
+                  ? `“${file.name}” is HEVC, which Windows PCs and many Android phones cannot play, so it is being converted to H.264 now. Keep this tab open until it finishes.`
+                  : verdict.inspected
+                    ? `“${file.name}” is ${sizeText(
+                        file.size,
+                      )} — shrinking it to 1080p now so it plays smoothly. Keep this tab open until it finishes.`
+                    : `${verdict.reason}. Converting it to 1080p in software so it plays everywhere — this can take a while, so keep this tab open.`,
+                { duration: 15000 },
+              );
+              report(
+                hevc
+                  ? "Converting HEVC to H.264 — keep this tab open…"
+                  : verdict.inspected
+                    ? `Shrinking ${sizeText(file.size)} to 1080p — keep this tab open…`
+                    : `${verdict.reason} — converting it here…`,
+                null,
+              );
+              const shrunk = await shrinkVideo(
+                { kind: "blob", blob: file },
+                file.name,
+                report,
+              );
+              stored = shrunk.file;
+              report(
+                hevc
+                  ? `Converted to ${sizeText(shrunk.after)} — saving it…`
+                  : `Shrunk to ${sizeText(shrunk.after)} — saving it…`,
+                null,
+              );
+              toast.success(
+                hevc
+                  ? `Converted to H.264 at ${shrunk.height}p — it plays on Windows and Android now.`
+                  : `Shrunk to ${shrunk.height}p — ${sizeText(
+                      shrunk.after,
+                    )} instead of ${sizeText(shrunk.before)}.`,
+              );
+            }
+          } else if (file.size >= MAX_LINK_BYTES) {
+            // Big, and already fine: there is nothing to gain from re-encoding.
             report(`${verdict.reason} — saving it as it is.`, null);
             toast.info(`${verdict.reason} — no need to shrink it.`);
-          } else if (!canShrinkVideo()) {
-            report(
-              `${verdict.reason}. This browser cannot shrink it, so it is saved as it is.`,
-              null,
-            );
-          } else {
-            // Said before it starts, not after: this takes minutes.
-            toast.info(
-              verdict.inspected
-                ? `“${file.name}” is ${sizeText(
-                    file.size,
-                  )} — shrinking it to 1080p now so it plays smoothly. Keep this tab open until it finishes.`
-                : `${verdict.reason}. Converting it to 1080p in software so it plays everywhere — this can take a while, so keep this tab open.`,
-              { duration: 15000 },
-            );
-            report(
-              verdict.inspected
-                ? `Shrinking ${sizeText(file.size)} to 1080p — keep this tab open…`
-                : `${verdict.reason} — converting it here…`,
-              null,
-            );
-            const shrunk = await shrinkVideo(
-              { kind: "blob", blob: file },
-              file.name,
-              report,
-            );
-            stored = shrunk.file;
-            report(`Shrunk to ${sizeText(shrunk.after)} — saving it…`, null);
-            toast.success(
-              `Shrunk to ${shrunk.height}p — ${sizeText(
-                shrunk.after,
-              )} instead of ${sizeText(shrunk.before)}.`,
-            );
           }
         } catch (error) {
           console.error("Shrinking failed:", error);
@@ -1425,9 +1460,11 @@ export default function MediaVault() {
       // rather than sent elsewhere — a Drive file gets the same treatment as a
       // chosen one, which is the whole point of the slow path.
       report(
-        verdict.inspected
-          ? "Shrinking to 1080p…"
-          : `${verdict.reason} — downloading it to convert here…`,
+        verdict.codec === "hevc"
+          ? "Converting HEVC to H.264 so it plays everywhere…"
+          : verdict.inspected
+            ? "Shrinking to 1080p…"
+            : `${verdict.reason} — downloading it to convert here…`,
         null,
       );
       const shrunk = await shrinkVideo(
@@ -2319,7 +2356,8 @@ export default function MediaVault() {
                   <p className="font-medium text-foreground">
                     This clip is {megabytes(file.size)}. It is checked on the
                     way in, and shrunk to 1080p only if it is too heavy to play
-                    smoothly.
+                    smoothly — or converted to H.264 if it is HEVC, so Windows
+                    and Android can play it too.
                   </p>
                   <p>
                     If it does need shrinking, that happens on this device, so

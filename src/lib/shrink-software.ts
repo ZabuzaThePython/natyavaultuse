@@ -40,9 +40,14 @@ const SECONDS_PER_VIDEO_SECOND_1080P = 4.2;
  * finishing. Callers use this before downloading a clip, so a refusal costs
  * nothing.
  */
-export function assertSoftwareSizeOk(name: string, seconds: number): void {
+export function assertSoftwareSizeOk(
+  name: string,
+  seconds: number,
+  bitrate = TARGET_BITRATE,
+): void {
   if (!(seconds > 0)) return;
-  const expected = (seconds * (TARGET_BITRATE + TARGET_AUDIO_BITRATE)) / 8;
+  const videoBitrate = bitrate > 0 ? bitrate : TARGET_BITRATE;
+  const expected = (seconds * (videoBitrate + TARGET_AUDIO_BITRATE)) / 8;
   if (expected <= MAX_OUTPUT_BYTES) return;
   throw new Error(
     `“${name}” is about ${Math.round(
@@ -112,14 +117,21 @@ export async function shrinkInSoftware(
     height: number;
     /** Source length in seconds, for the estimate and the size guard. */
     durationSeconds: number;
+    /**
+     * Video bitrate for the result, when the source has its own figure worth
+     * keeping. Defaults to the 1080p / 4 Mbps target.
+     */
+    bitrate?: number;
     report: (message: string, fraction: number | null) => void;
   },
 ): Promise<SoftwareShrink> {
   const { name, durationSeconds, report } = options;
   const height = Math.min(TARGET_HEIGHT, options.height || TARGET_HEIGHT);
+  const bitrate =
+    options.bitrate && options.bitrate > 0 ? options.bitrate : TARGET_BITRATE;
 
   const run = chain.then(() =>
-    convert(file, name, height, durationSeconds, report),
+    convert(file, name, height, durationSeconds, bitrate, report),
   );
   // A failure must not poison the queue for the next clip.
   chain = run.catch(() => undefined);
@@ -161,6 +173,7 @@ async function convert(
   name: string,
   height: number,
   durationSeconds: number,
+  bitrate: number,
   report: (message: string, fraction: number | null) => void,
 ): Promise<SoftwareShrink> {
   const ffmpeg = await ffmpegEngine(report);
@@ -210,7 +223,7 @@ async function convert(
         : await probeDuration(ffmpeg, `${mountPoint}/${inputName}`);
 
     // Refuse the clips that cannot finish, before spending an hour finding out.
-    assertSoftwareSizeOk(name, seconds);
+    assertSoftwareSizeOk(name, seconds, bitrate);
 
     total = softwareShrinkSeconds(height, seconds);
     report(
@@ -234,7 +247,7 @@ async function convert(
       "-preset",
       "veryfast",
       "-b:v",
-      `${Math.round(TARGET_BITRATE / 1000)}k`,
+      `${Math.round(bitrate / 1000)}k`,
       "-c:a",
       "aac",
       "-b:a",

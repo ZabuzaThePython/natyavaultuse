@@ -146,12 +146,18 @@ async function relayDriveMedia(ctx: ActionCtx, request: Request) {
     // The difference between a used-up download limit and a permission problem
     // is the whole answer, so it is passed through.
     const detail = (await upstream.text().catch(() => "")).slice(0, 600);
+    // Copied name by name rather than spread: `Headers` is only iterable with
+    // `DOM.Iterable`, which the Convex function tsconfig does not include.
+    const errorHeaders: Record<string, string> = {
+      "Access-Control-Allow-Origin": "*",
+      "content-type": "text/plain; charset=utf-8",
+    };
+    passthrough.forEach((value, name) => {
+      if (name !== "content-type") errorHeaders[name] = value;
+    });
     return new Response(detail || `Drive answered ${upstream.status}`, {
       status: upstream.status,
-      headers: {
-        ...Object.fromEntries(passthrough),
-        "content-type": "text/plain; charset=utf-8",
-      },
+      headers: errorHeaders,
     });
   }
   return new Response(upstream.body, {
