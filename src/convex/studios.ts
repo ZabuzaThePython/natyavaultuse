@@ -265,7 +265,7 @@ export async function freeStudioCode(
   return null;
 }
 
-async function uniqueFolderName(
+export async function uniqueFolderName(
   ctx: MutationCtx,
   base: string,
 ): Promise<string> {

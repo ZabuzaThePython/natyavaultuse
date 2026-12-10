@@ -1,11 +1,12 @@
 import { getAuthUserId } from "@convex-dev/auth/server";
-import { mutation } from "./_generated/server";
+import { internalMutation, mutation } from "./_generated/server";
 import {
   addStudioMember,
   folderNameFor,
   freeStudioCode,
   isPlatformAdmin,
   membershipFor,
+  uniqueFolderName,
 } from "./studios";
 
 /**
@@ -161,6 +162,36 @@ export const studiosBackfill = mutation({
       students,
       unplaced,
     };
+  },
+});
+
+/**
+ * Give every studio its own folder name.
+ *
+ * The first backfill adopted the archive's existing `NatyaVault` folder for the
+ * one studio, so every later studio resolved to that same folder name and no
+ * studio-specific folder was ever made. This renames any studio still on the
+ * shared name to its own `nv…` name and clears the cached folder id, so the
+ * next vault open (or upload) creates the folder. Files already in `NatyaVault`
+ * stay where they are.
+ *
+ * Safe to re-run: a studio that already has its own name is skipped.
+ */
+export const separateStudioFolders = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const studios = await ctx.db.query("studios").collect();
+    const renamed: string[] = [];
+    for (const studio of studios) {
+      if (studio.folderName !== LEGACY_FOLDER) continue;
+      const folderName = await uniqueFolderName(ctx, folderNameFor(studio.name));
+      await ctx.db.patch(studio._id, {
+        folderName,
+        driveFolderId: undefined,
+      });
+      renamed.push(`${studio.name} → ${folderName}`);
+    }
+    return { renamed, count: renamed.length };
   },
 });
 
