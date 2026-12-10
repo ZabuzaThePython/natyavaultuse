@@ -159,10 +159,21 @@ function uploadRefusal(status: number, body: string): Error {
  *
  * `fetch` cannot report upload progress, and a 2.8 GB clip gives no sign of
  * life for minutes — which looks exactly like a frozen page. XHR can, so the
- * progress bar keeps moving while the bytes are on their way. It also has a
- * timeout: without one, a stalled upload sat on "Uploading…" forever.
+ * progress bar keeps moving while the bytes are on their way. It also watches
+ * for a stall: an upload that stops moving no longer sits on "Uploading…"
+ * forever. That watch is reset by every byte, so a big upload is never cut just
+ * for taking a long time.
  */
-const UPLOAD_TIMEOUT_MS = 30 * 60 * 1000;
+const UPLOAD_STALL_MS = 3 * 60 * 1000;
+
+/**
+ * How long to wait for Google's answer once the last byte has been sent.
+ *
+ * Nothing is lost at that point — the file is on its way — but Google, or the
+ * relay in front of it, can take minutes to confirm a multi-gigabyte file.
+ * Cutting that short would throw away a finished upload.
+ */
+const UPLOAD_FINISH_MS = 20 * 60 * 1000;
 
 function putToDrive(
   url: string,
@@ -172,30 +183,75 @@ function putToDrive(
 ): Promise<DrivePutResult> {
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let sent = 0;
+    let settled = false;
+
+    const stopTimer = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    };
+    const succeed = (result: DrivePutResult) => {
+      if (settled) return;
+      settled = true;
+      stopTimer();
+      resolve(result);
+    };
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      stopTimer();
+      reject(error);
+    };
+
+    // Every byte that moves pushes the deadline out. Only silence reaches it,
+    // so an hour-long upload of a huge file is never cut for being slow.
+    const arm = (wait: number) => {
+      stopTimer();
+      timer = setTimeout(() => {
+        request.abort();
+        fail(
+          new Error(
+            `Google Drive stopped receiving this file — no data moved for ${Math.round(
+              wait / 60000,
+            )} minutes${
+              sent > 0
+                ? ` after ${Math.round(sent / (1024 * 1024))} MB of ${Math.round(
+                    file.size / (1024 * 1024),
+                  )} MB`
+                : ""
+            }. Check the connection, then try again.`,
+          ),
+        );
+      }, wait);
+    };
+
     request.open("PUT", url);
     request.setRequestHeader("Content-Type", mimeType);
-    request.timeout = UPLOAD_TIMEOUT_MS;
     request.upload.onprogress = (event) => {
+      sent = event.loaded;
+      arm(UPLOAD_STALL_MS);
       if (!onProgress || !event.lengthComputable || event.total === 0) return;
       onProgress(event.loaded / event.total);
     };
+    // The answer starting to arrive is movement too.
+    request.onreadystatechange = () => {
+      if (request.readyState >= 2) arm(UPLOAD_STALL_MS);
+    };
+    // The whole file is sent; now only Google's confirmation is outstanding.
+    request.upload.onload = () => arm(UPLOAD_FINISH_MS);
     request.onload = () =>
-      resolve({
+      succeed({
         ok: request.status >= 200 && request.status < 300,
         status: request.status,
         text: request.responseText,
       });
     // A blocked request (the preview iframe's CSP, or no network) rejects,
     // which is what sends the upload through the Convex relay instead.
-    request.onerror = () => reject(new Error("Network request failed"));
-    request.onabort = () => reject(new Error("Upload cancelled"));
-    request.ontimeout = () =>
-      reject(
-        new Error(
-          "The upload stopped moving for 30 minutes and was abandoned. Check the connection, then try again.",
-        ),
-      );
+    request.onerror = () => fail(new Error("Network request failed"));
+    request.onabort = () => fail(new Error("Upload cancelled"));
     request.send(file);
+    arm(UPLOAD_STALL_MS);
   });
 }
 
