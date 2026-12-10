@@ -18,7 +18,7 @@
 import type { FFmpeg } from "@ffmpeg/ffmpeg";
 import { ffmpegEngine } from "@/lib/link-video";
 
-/** Same targets as the fast path, so both produce a matching clip. */
+/** The best target: 1080p at 4 Mbps, same as the fast path. */
 const TARGET_HEIGHT = 1080;
 const TARGET_BITRATE = 4_000_000;
 const TARGET_AUDIO_BITRATE = 128_000;
@@ -33,6 +33,112 @@ const TARGET_AUDIO_BITRATE = 128_000;
 const SECONDS_PER_VIDEO_SECOND_1080P = 4.2;
 
 /**
+ * Largest result this will attempt.
+ *
+ * The output is built in WebAssembly memory, and that memory is addressed with
+ * 32 bits, so a result approaching the 2 GB ceiling kills the tab instead of
+ * finishing. Staying well below it leaves room for ffmpeg's own buffers.
+ */
+const MAX_OUTPUT_BYTES = 700 * 1024 * 1024;
+
+/**
+ * Longest software conversion this will start, in seconds of work.
+ *
+ * A tab left converting for four hours is not going to finish: phones suspend
+ * it, laptops sleep, and the person gives up long before. Refusing with words
+ * beats starting a job that is certain to die.
+ */
+const MAX_SOFTWARE_SECONDS = 2 * 60 * 60;
+
+/** Smallest height a long clip is dropped to rather than refused. */
+const MIN_HEIGHT = 480;
+
+/**
+ * The heights a long clip may be stepped down to.
+ *
+ * A 40-minute recording cannot be 1080p inside this memory budget, but 720p is
+ * still sharp enough to learn from, and it is the difference between "shrunk"
+ * and "refused". Each step is tried in order; the first that fits is used.
+ */
+const RUNGS = [
+  { height: 1080, bitrate: 4_000_000 },
+  { height: 720, bitrate: 2_500_000 },
+  { height: 640, bitrate: 1_500_000 },
+  { height: 480, bitrate: 1_000_000 },
+];
+
+/** Bytes the result will take, from length and video bitrate. */
+function estimateBytes(seconds: number, bitrate: number): number {
+  return (seconds * (bitrate + TARGET_AUDIO_BITRATE)) / 8;
+}
+
+/** What a software conversion will produce, and at what quality. */
+export interface SoftwareTarget {
+  height: number;
+  bitrate: number;
+}
+
+/**
+ * The best quality that still fits in browser memory.
+ *
+ * The requested target is used when it fits. When it does not — a long class
+ * recording — the clip is stepped down instead of refused, because a 720p copy
+ * that plays on Windows is worth more than no copy at all.
+ */
+export function planSoftwareTarget(
+  seconds: number,
+  height = TARGET_HEIGHT,
+  bitrate = TARGET_BITRATE,
+): SoftwareTarget {
+  const capHeight = Math.min(TARGET_HEIGHT, height > 0 ? height : TARGET_HEIGHT);
+  const capBitrate =
+    bitrate > 0 ? Math.min(TARGET_BITRATE, Math.round(bitrate)) : TARGET_BITRATE;
+
+  let chosen: SoftwareTarget = { height: capHeight, bitrate: capBitrate };
+  for (const rung of RUNGS) {
+    chosen = {
+      height: Math.min(rung.height, capHeight),
+      bitrate: Math.min(rung.bitrate, capBitrate),
+    };
+    if (!(seconds > 0) || estimateBytes(seconds, chosen.bitrate) <= MAX_OUTPUT_BYTES) {
+      return chosen;
+    }
+  }
+  return chosen;
+}
+
+/** Whether this clip is too much for a browser conversion at all. */
+function refusalFor(
+  name: string,
+  seconds: number,
+  sourceHeight: number,
+  target: SoftwareTarget,
+): Error | null {
+  if (!(seconds > 0)) return null;
+  const work = softwareShrinkSeconds(sourceHeight, seconds);
+  if (work > MAX_SOFTWARE_SECONDS) {
+    return new Error(
+      `“${name}” is about ${Math.round(
+        seconds / 60,
+      )} minutes long, and converting it on this device would take about ${softwareShrinkTimeText(
+        work,
+      )} — longer than a browser tab survives. Convert it once on the phone or Mac that recorded it (or with HandBrake, which is free on Windows), then add the MP4: that copy plays on Windows and Android too.`,
+    );
+  }
+  if (
+    estimateBytes(seconds, target.bitrate) > MAX_OUTPUT_BYTES &&
+    target.height <= MIN_HEIGHT
+  ) {
+    return new Error(
+      `“${name}” is about ${Math.round(
+        seconds / 60,
+      )} minutes long, and even at ${target.height}p the result is more memory than a browser has. Convert it once on the phone or Mac that recorded it (or with HandBrake on a computer), then add the MP4.`,
+    );
+  }
+  return null;
+}
+
+/**
  * Refuse a clip that cannot finish, before an hour of work.
  *
  * The length decides it rather than the size on disk: the result is built in
@@ -44,27 +150,12 @@ export function assertSoftwareSizeOk(
   name: string,
   seconds: number,
   bitrate = TARGET_BITRATE,
+  sourceHeight = TARGET_HEIGHT,
 ): void {
-  if (!(seconds > 0)) return;
-  const videoBitrate = bitrate > 0 ? bitrate : TARGET_BITRATE;
-  const expected = (seconds * (videoBitrate + TARGET_AUDIO_BITRATE)) / 8;
-  if (expected <= MAX_OUTPUT_BYTES) return;
-  throw new Error(
-    `“${name}” is about ${Math.round(
-      seconds / 60,
-    )} minutes long, which would take hours of software conversion and more memory than a browser has. Shrink it on a device that can play it, or convert it to H.264 first (HandBrake does it free on Windows).`,
-  );
+  const target = planSoftwareTarget(seconds, sourceHeight, bitrate);
+  const refusal = refusalFor(name, seconds, sourceHeight, target);
+  if (refusal) throw refusal;
 }
-
-/**
- * Largest result this will attempt.
- *
- * The output is built in WebAssembly memory, and that memory is addressed with
- * 32 bits, so a result approaching the 2 GB ceiling kills the tab instead of
- * finishing. A clip long enough to go past this is also one that would take
- * hours of software decoding, so it is refused with words instead.
- */
-const MAX_OUTPUT_BYTES = 700 * 1024 * 1024;
 
 /** What a software conversion produced. */
 export interface SoftwareShrink {
@@ -72,6 +163,8 @@ export interface SoftwareShrink {
   file: File;
   /** Bytes after conversion. */
   after: number;
+  /** The height it was actually produced at (a long clip steps down). */
+  height: number;
 }
 
 /** Roughly how long a software conversion will take, in seconds. */
@@ -103,6 +196,49 @@ export function softwareShrinkTimeText(seconds: number): string {
  */
 let chain: Promise<unknown> = Promise.resolve();
 
+/** What `ffmpeg -i` says about a clip: its length, and its picture size. */
+interface Probe {
+  seconds: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Ask ffmpeg about the clip.
+ *
+ * `-i` with no output writes the stream list to the log and exits non-zero,
+ * which is the cheapest way to ask without a separate ffprobe binary.
+ */
+async function probe(ffmpeg: FFmpeg, path: string): Promise<Probe> {
+  let log = "";
+  const onLog = ({ message }: { message: string }) => {
+    log += `${message}\n`;
+  };
+  ffmpeg.on("log", onLog);
+  try {
+    await ffmpeg.exec(["-i", path]).catch(() => undefined);
+  } finally {
+    ffmpeg.off("log", onLog);
+  }
+  const duration = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(log);
+  const size = /Video:.*?(\d{2,5})x(\d{2,5})/.exec(log);
+  return {
+    seconds: duration
+      ? Number(duration[1]) * 3600 +
+        Number(duration[2]) * 60 +
+        Number(duration[3])
+      : 0,
+    width: size ? Number(size[1]) : 0,
+    height: size ? Number(size[2]) : 0,
+  };
+}
+
+/** The extension on a file name, so ffmpeg can sniff the container. */
+function extensionOf(name: string): string {
+  const match = /\\.([A-Za-z0-9]+)$/.exec(name);
+  return match ? `.${match[1].toLowerCase()}` : "";
+}
+
 /**
  * Convert a file this device cannot decode, in software.
  *
@@ -117,6 +253,8 @@ export async function shrinkInSoftware(
     height: number;
     /** Source length in seconds, for the estimate and the size guard. */
     durationSeconds: number;
+    /** The source's own height, which decides the decoding cost. */
+    sourceHeight?: number;
     /**
      * Video bitrate for the result, when the source has its own figure worth
      * keeping. Defaults to the 1080p / 4 Mbps target.
@@ -129,53 +267,34 @@ export async function shrinkInSoftware(
   const height = Math.min(TARGET_HEIGHT, options.height || TARGET_HEIGHT);
   const bitrate =
     options.bitrate && options.bitrate > 0 ? options.bitrate : TARGET_BITRATE;
+  const sourceHeight = Math.max(options.sourceHeight ?? 0, height);
 
   const run = chain.then(() =>
-    convert(file, name, height, durationSeconds, bitrate, report),
+    convert(file, name, {
+      height,
+      bitrate,
+      durationSeconds,
+      sourceHeight,
+      report,
+    }),
   );
   // A failure must not poison the queue for the next clip.
   chain = run.catch(() => undefined);
   return run;
 }
 
-/**
- * Ask ffmpeg how long the clip is.
- *
- * `-i` with no output writes the stream list to the log and exits non-zero,
- * which is the cheapest way to ask without a separate ffprobe binary.
- */
-async function probeDuration(ffmpeg: FFmpeg, path: string): Promise<number> {
-  let log = "";
-  const onLog = ({ message }: { message: string }) => {
-    log += `${message}\n`;
-  };
-  ffmpeg.on("log", onLog);
-  try {
-    await ffmpeg.exec(["-i", path]).catch(() => undefined);
-  } finally {
-    ffmpeg.off("log", onLog);
-  }
-  const match = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(log);
-  if (!match) return 0;
-  return (
-    Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3])
-  );
-}
-
-/** The extension on a file name, so ffmpeg can sniff the container. */
-function extensionOf(name: string): string {
-  const match = /\.([A-Za-z0-9]+)$/.exec(name);
-  return match ? `.${match[1].toLowerCase()}` : "";
-}
-
 async function convert(
   file: Blob,
   name: string,
-  height: number,
-  durationSeconds: number,
-  bitrate: number,
-  report: (message: string, fraction: number | null) => void,
+  options: {
+    height: number;
+    bitrate: number;
+    durationSeconds: number;
+    sourceHeight: number;
+    report: (message: string, fraction: number | null) => void;
+  },
 ): Promise<SoftwareShrink> {
+  const { report } = options;
   const ffmpeg = await ffmpegEngine(report);
   const mountPoint = "/clip";
   const outputPath = "/out.mp4";
@@ -183,7 +302,7 @@ async function convert(
   // ffmpeg's argument list as-is.
   const inputName = `input${extensionOf(name)}`;
   const mounted = new File([file], inputName, { type: file.type });
-  const stem = name.replace(/\.[^.]+$/, "") || "clip";
+  const stem = name.replace(/\\.[^.]+$/, "") || "clip";
 
   // `files` + WORKERFS reads from the File on demand, so the original never
   // enters the WebAssembly heap. The mount point has to exist first.
@@ -216,23 +335,41 @@ async function convert(
   };
   ffmpeg.on("progress", onProgress);
 
+  // The last lines ffmpeg wrote, so a failure can say why instead of guessing.
+  const logTail: string[] = [];
+  const onLog = ({ message }: { message: string }) => {
+    logTail.push(message);
+    if (logTail.length > 40) logTail.shift();
+  };
+  ffmpeg.on("log", onLog);
+
   try {
-    const seconds =
-      durationSeconds > 0
-        ? durationSeconds
-        : await probeDuration(ffmpeg, `${mountPoint}/${inputName}`);
+    const info =
+      options.durationSeconds > 0
+        ? { seconds: options.durationSeconds, width: 0, height: options.sourceHeight }
+        : await probe(ffmpeg, `${mountPoint}/${inputName}`);
+    const seconds = info.seconds;
+    const sourceHeight = Math.max(info.height || 0, options.sourceHeight);
 
-    // Refuse the clips that cannot finish, before spending an hour finding out.
-    assertSoftwareSizeOk(name, seconds, bitrate);
+    // Step the quality down rather than refuse a long clip, then refuse only
+    // the clips that cannot finish at all.
+    const target = planSoftwareTarget(seconds, options.height, options.bitrate);
+    const refusal = refusalFor(name, seconds, sourceHeight, target);
+    if (refusal) throw refusal;
 
-    total = softwareShrinkSeconds(height, seconds);
+    total = softwareShrinkSeconds(sourceHeight, seconds);
     report(
-      `This device cannot decode this clip directly, so it is converting it in software — ${
+      `This device cannot decode this clip directly, so it is converting it to ${
+        target.height
+      }p H.264 in software — ${
         total > 0 ? softwareShrinkTimeText(total) : "this takes a while"
       }. You can keep using the app; leave this tab open.`,
       null,
     );
 
+    // `format=yuv420p` is not decoration: an iPhone records HEVC at 10 bits,
+    // and libx264 here is an 8-bit build. Without this the encode can fail —
+    // or produce a file Chrome shows as a black frame.
     const code = await ffmpeg.exec([
       "-i",
       `${mountPoint}/${inputName}`,
@@ -241,13 +378,21 @@ async function convert(
       "-map",
       "0:a:0?",
       "-vf",
-      `scale=-2:${height}`,
+      `scale=-2:${target.height},format=yuv420p`,
       "-c:v",
       "libx264",
       "-preset",
       "veryfast",
+      "-profile:v",
+      "main",
+      "-pix_fmt",
+      "yuv420p",
       "-b:v",
-      `${Math.round(bitrate / 1000)}k`,
+      `${Math.round(target.bitrate / 1000)}k`,
+      "-maxrate",
+      `${Math.round(target.bitrate / 1000)}k`,
+      "-bufsize",
+      `${Math.round((target.bitrate * 2) / 1000)}k`,
       "-c:a",
       "aac",
       "-b:a",
@@ -260,8 +405,18 @@ async function convert(
     ]);
 
     if (code !== 0) {
+      // ffmpeg's own line is the only thing that says what went wrong, so it is
+      // carried into the message instead of being thrown away.
+      const detail = logTail
+        .reverse()
+        .find((line) => /error|invalid|unable|failed|no such/i.test(line))
+        ?.replace(/^\\[[^\\]]*\\]\\s*/, "")
+        .trim()
+        .slice(0, 150);
       throw new Error(
-        `“${name}” could not be converted on this device. Download it and convert it to MP4 with HandBrake, then upload that.`,
+        `“${name}” could not be converted on this device${
+          detail ? ` (${detail})` : ""
+        }. Download it and convert it to MP4 with HandBrake, then upload that.`,
       );
     }
 
@@ -277,9 +432,11 @@ async function convert(
         lastModified: Date.now(),
       }),
       after: bytes.byteLength,
+      height: target.height,
     };
   } finally {
     ffmpeg.off("progress", onProgress);
+    ffmpeg.off("log", onLog);
     await ffmpeg.deleteFile(outputPath).catch(() => undefined);
     await ffmpeg.unmount(mountPoint).catch(() => undefined);
   }

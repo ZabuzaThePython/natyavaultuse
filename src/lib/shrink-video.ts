@@ -397,7 +397,9 @@ async function shrinkUnreadable(
     before: blob.size,
     after: shrunk.after,
     width: 0,
-    height: TARGET_HEIGHT,
+    // The software converter reports the height it actually produced: a long
+    // clip is stepped down rather than refused.
+    height: shrunk.height,
   };
 }
 
@@ -479,7 +481,7 @@ export async function shrinkVideo(
       const durationSeconds = await durationOf(input);
       // Said before gigabytes come down, not after: a clip too long for the
       // browser's memory is refused either way, and asking first is free.
-      assertSoftwareSizeOk(name, durationSeconds, targetBitrate);
+      assertSoftwareSizeOk(name, durationSeconds, targetBitrate, sourceHeight);
       const blob =
         source.kind === "blob"
           ? source.blob
@@ -488,6 +490,7 @@ export async function shrinkVideo(
         name,
         height,
         durationSeconds,
+        sourceHeight,
         report,
         bitrate: targetBitrate,
       });
@@ -496,7 +499,7 @@ export async function shrinkVideo(
         before: blob.size,
         after: shrunk.after,
         width,
-        height,
+        height: shrunk.height,
       };
     };
 

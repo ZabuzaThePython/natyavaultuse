@@ -17,14 +17,32 @@ export type DriveStatus = FunctionReturnType<typeof api.drive.status>;
  * The preview iframe's Content-Security-Policy only permits the Convex hosts,
  * so a direct browser PUT to Google Drive is blocked (it surfaces as "Failed
  * to fetch"). The Convex site relays the body to Drive instead.
+ *
+ * The site URL is derived from the cloud URL when it is not given, so a build
+ * that only sets `VITE_CONVEX_URL` still relays to its own deployment. A
+ * hand-written host here once pointed at a deleted deployment, which made every
+ * relayed upload fail with no explanation.
  */
-const CONVEX_SITE_URL = (import.meta.env.VITE_CONVEX_SITE_URL as string | undefined)
+const CLOUD_URL = (import.meta.env.VITE_CONVEX_URL as string | undefined)
   ?.trim()
   .replace(/\/$/, "");
 
+const CONVEX_SITE_URL = (() => {
+  const configured = (import.meta.env.VITE_CONVEX_SITE_URL as string | undefined)
+    ?.trim()
+    .replace(/\/$/, "");
+  if (configured) return configured;
+  if (CLOUD_URL) return CLOUD_URL.replace(/\.convex\.cloud$/, ".convex.site");
+  return "";
+})();
+
 function proxiedUploadUrl(uploadUrl: string): string {
-  const base = CONVEX_SITE_URL ?? "https://neat-sockeye-350.convex.site";
-  return `${base}/drive/upload-proxy?uploadUrl=${encodeURIComponent(uploadUrl)}`;
+  if (!CONVEX_SITE_URL) {
+    throw new Error(
+      "This build has no Convex address, so the upload relay cannot be used. Reload the app and try again.",
+    );
+  }
+  return `${CONVEX_SITE_URL}/drive/upload-proxy?uploadUrl=${encodeURIComponent(uploadUrl)}`;
 }
 
 export interface DriveUploadResult {
@@ -84,12 +102,68 @@ interface DrivePutResult {
 }
 
 /**
+ * What Google said when it refused the bytes, in words for the person.
+ *
+ * The status alone ("failed with status 403") sends everyone to the wrong
+ * place: a full Drive, an expired connection and a rate limit are all 403 or
+ * 401 and need different fixes.
+ */
+function uploadRefusal(status: number, body: string): Error {
+  let reason = "";
+  let message = "";
+  try {
+    const parsed = JSON.parse(body) as {
+      error?: { message?: string; errors?: { reason?: string }[] };
+    };
+    reason = parsed.error?.errors?.[0]?.reason ?? "";
+    message = parsed.error?.message ?? "";
+  } catch {
+    // Not JSON (an HTML error page, or a plain line): the status still helps.
+  }
+  const haystack = `${reason} ${message} ${body}`;
+
+  if (/storageQuota|storage quota/i.test(haystack)) {
+    return new Error(
+      "Google Drive has no space left, so it could not take this file. Empty the Drive bin or free some space, then upload again.",
+    );
+  }
+  if (/insufficientFilePermissions|fileNotWritable|permission/i.test(haystack)) {
+    return new Error(
+      "Google Drive would not allow this upload. Reconnect Google Drive from the Media Vault, then try again.",
+    );
+  }
+  if (status === 401 || /invalidCredentials|unauthorized|invalid_grant/i.test(haystack)) {
+    return new Error(
+      "The Google Drive connection has expired. Reconnect Google Drive from the Media Vault, then try again.",
+    );
+  }
+  if (status === 429 || /rateLimit|userRateLimit|quotaExceeded/i.test(haystack)) {
+    return new Error(
+      "Google Drive is asking us to slow down. Wait a minute, then upload again.",
+    );
+  }
+  if (status >= 500) {
+    return new Error(
+      "Google Drive did not answer properly (it said the server had a problem). Try again in a few minutes.",
+    );
+  }
+  return new Error(
+    `Google Drive refused this file${
+      message ? `: ${message}` : ` (status ${status})`
+    }.`,
+  );
+}
+
+/**
  * PUT the bytes, saying how much has gone so far.
  *
  * `fetch` cannot report upload progress, and a 2.8 GB clip gives no sign of
  * life for minutes — which looks exactly like a frozen page. XHR can, so the
- * progress bar keeps moving while the bytes are on their way.
+ * progress bar keeps moving while the bytes are on their way. It also has a
+ * timeout: without one, a stalled upload sat on "Uploading…" forever.
  */
+const UPLOAD_TIMEOUT_MS = 30 * 60 * 1000;
+
 function putToDrive(
   url: string,
   file: File,
@@ -100,6 +174,7 @@ function putToDrive(
     const request = new XMLHttpRequest();
     request.open("PUT", url);
     request.setRequestHeader("Content-Type", mimeType);
+    request.timeout = UPLOAD_TIMEOUT_MS;
     request.upload.onprogress = (event) => {
       if (!onProgress || !event.lengthComputable || event.total === 0) return;
       onProgress(event.loaded / event.total);
@@ -114,6 +189,12 @@ function putToDrive(
     // which is what sends the upload through the Convex relay instead.
     request.onerror = () => reject(new Error("Network request failed"));
     request.onabort = () => reject(new Error("Upload cancelled"));
+    request.ontimeout = () =>
+      reject(
+        new Error(
+          "The upload stopped moving for 30 minutes and was abandoned. Check the connection, then try again.",
+        ),
+      );
     request.send(file);
   });
 }
@@ -180,7 +261,7 @@ export async function uploadFileToDrive(
 
   if (!response.ok) {
     void callbacks.cancelUpload?.({ uploadUrl });
-    throw new Error(`Google Drive upload failed with status ${response.status}`);
+    throw uploadRefusal(response.status, response.text);
   }
 
   let json: { id?: string; name?: string; size?: string };

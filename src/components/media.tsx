@@ -385,8 +385,10 @@ function VideoFrame({
                   The file arrives fine, but it is a QuickTime clip with HEVC
                   video, which this browser cannot read. Choose Shrink below:
                   this app converts it here in software, which is slow but
-                  needs nothing installed, and the 1080p copy plays on any
-                  device. Safari on an Apple device can play it as it is.
+                  needs nothing installed, and the H.264 copy plays on any
+                  device. Safari on an Apple device can play it as it is. On
+                  Windows, the HEVC Video Extensions from the Microsoft Store
+                  let some PCs play it without converting.
                 </p>
               </>
             ) : (

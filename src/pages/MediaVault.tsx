@@ -1032,22 +1032,21 @@ export default function MediaVault() {
         };
       } catch (error) {
         console.error("Drive upload failed:", error);
-        // Surface the underlying reason — it is the only way to tell an expired
-        // connection apart from an oversized file or a Google API error.
+        // Drive's own reason is the useful part: a full Drive, an expired
+        // connection and a refused permission all need different fixes, and the
+        // size of the file is not the reason any of them happened.
         const reason = (
-          error instanceof Error ? error.message : String(error ?? "")
-        ).slice(0, 120);
+          error instanceof Error ? error.message.trim() : String(error ?? "")
+        ).replace(/\.$/, "");
         if (file.size > MAX_PERSISTENT_BYTES) {
           throw new Error(
-            `Google Drive could not take this file (${reason}). At ${megabytes(
+            `${reason}. At ${megabytes(
               file.size,
-            )} it is too big to keep in this browser, so nothing was saved — try again.`,
+            )} the file is too big to keep in this browser instead, so nothing was saved.`,
           );
         }
         toast.error(
-          /connect google drive/i.test(reason)
-            ? "Google Drive needs connecting again — saved to this browser for now."
-            : `Drive upload failed (${reason}) — saved to this browser instead.`,
+          `${reason}. For now it is saved to this browser only.`,
         );
       }
     } else if (file.size > MAX_PERSISTENT_BYTES) {
