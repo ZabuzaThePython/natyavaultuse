@@ -273,6 +273,13 @@ function downloadRefused(name: string, status: number, body: string): Error {
  * disk, so a clip from Drive is downloaded once and then read back from disk as
  * it converts — it is never copied into the WebAssembly heap, which is what
  * makes a multi-gigabyte clip possible at all.
+ *
+ * It comes down in ranges rather than one response. The relay in front of Drive
+ * hands the whole file to a `<video>` element perfectly well, but a single full
+ * response to `fetch` is cut off part-way through (the body read fails with
+ * "Failed to fetch" and no CORS header comes back) — the same relay serves
+ * ranges happily, and the player streams through them, which is why playback
+ * works where one big download did not.
  */
 async function downloadSource(
   url: string,
@@ -287,54 +294,67 @@ async function downloadSource(
     null,
   );
 
-  const attempt = async (range: string | null): Promise<Response | null> => {
+  /** Small enough for the relay to finish, big enough that a big clip is quick. */
+  const CHUNK_BYTES = 4 * 1024 * 1024;
+  const parts: Blob[] = [];
+  let offset = 0;
+  let total = knownSize;
+  let type = "video/mp4";
+
+  for (let guard = 0; guard < 10_000; guard++) {
+    let response: Response | null;
     try {
-      return await fetch(url, range ? { headers: { Range: range } } : {});
+      response = await fetch(url, {
+        headers: { Range: `bytes=${offset}-${offset + CHUNK_BYTES - 1}` },
+      });
     } catch {
-      return null;
+      response = null;
     }
-  };
 
-  let response = await attempt(null);
-  if (response === null) {
-    throw new Error(
-      `“${name}” could not be downloaded from Google Drive. Check the connection and try again.`,
-    );
-  }
-
-  // Drive sometimes refuses to hand the whole file over as one response while
-  // serving byte ranges perfectly well — which is how the clip plays in the
-  // player. Asking for the same bytes as a range is the difference between
-  // "added as it is" and a clip that actually gets converted.
-  if (response.status === 403) {
-    const ranged = await attempt("bytes=0-");
-    if (ranged !== null && (ranged.ok || ranged.status === 206)) {
-      response = ranged;
-    } else if (ranged !== null) {
-      response = ranged;
+    if (response === null) {
+      throw new Error(
+        offset === 0
+          ? `“${name}” could not be downloaded from Google Drive. Check the connection and try again.`
+          : `Google Drive stopped sending “${name}” part-way through. Try again, or download the clip in Drive and add it with “Add media”.`,
+      );
     }
-  }
 
-  if (!response.ok && response.status !== 206) {
-    const body = (await response.text().catch(() => "")).slice(0, 600);
-    throw downloadRefused(name, response.status, body);
-  }
+    if (!response.ok && response.status !== 206) {
+      const body = (await response.text().catch(() => "")).slice(0, 600);
+      throw downloadRefused(name, response.status, body);
+    }
 
-  // `blob()` lets the browser keep a large body on disk rather than in the
-  // JavaScript heap, which is the difference between a 2.8 GB clip working and
-  // the tab running out of memory.
-  let blob: Blob;
-  try {
-    blob = await response.blob();
-  } catch {
-    throw new Error(
-      `Google Drive stopped sending “${name}” part-way through. Download the clip in Drive and add it with “Add media” instead.`,
+    if (offset === 0) {
+      // "bytes 0-4194303/18134614": the total is what makes progress real.
+      const totalMatch = /\/(\d+)\s*$/.exec(
+        response.headers.get("content-range") ?? "",
+      );
+      if (totalMatch) total = Number(totalMatch[1]);
+      type = response.headers.get("content-type") || type;
+    }
+
+    let chunk: Blob;
+    try {
+      chunk = await response.blob();
+    } catch {
+      throw new Error(
+        `Google Drive stopped sending “${name}” part-way through. Try again, or download the clip in Drive and add it with “Add media”.`,
+      );
+    }
+    if (chunk.size === 0) break;
+    parts.push(chunk);
+    offset += chunk.size;
+    report(
+      `Downloading “${name}”${total > 0 ? ` (${sizeText(total)})` : ""}…`,
+      total > 0 ? Math.min(1, offset / total) : null,
     );
+    if (total > 0 ? offset >= total : chunk.size < CHUNK_BYTES) break;
   }
-  if (blob.size === 0) {
+
+  if (parts.length === 0) {
     throw new Error(`Google Drive sent no video for “${name}”. Try again.`);
   }
-  return blob;
+  return new Blob(parts, { type });
 }
 
 /** Average bitrate in bits per second, or 0 when the container refuses. */
@@ -512,21 +532,40 @@ export async function shrinkVideo(
       target: new BufferTarget(),
     });
 
-    const conversion = await Conversion.init({
-      input,
-      output,
-      video: {
-        // Always H.264: converting is mostly done to leave HEVC behind, and a
-        // clip that stays HEVC plays nowhere but Safari.
-        codec: "avc",
-        height,
-        fit: "contain",
-        quality: new Quality({ bitrate: targetBitrate }),
-        hardwareAcceleration: "prefer-hardware",
-        keyFrameInterval: 2,
-      },
-      audio: { codec: "aac", quality: new Quality({ bitrate: TARGET_AUDIO_BITRATE }) },
-    });
+    /**
+     * Build the chunked conversion, or say the browser cannot encode.
+     *
+     * mediabunny configures the browser's encoder while it sets this up, so a
+     * browser with no usable H.264 encoder fails here rather than at the first
+     * frame — with Chrome's "Unsupported configuration" DOMException.
+     */
+    let conversion: Conversion;
+    try {
+      conversion = await Conversion.init({
+        input,
+        output,
+        video: {
+          // Always H.264: converting is mostly done to leave HEVC behind, and a
+          // clip that stays HEVC plays nowhere but Safari.
+          codec: "avc",
+          height,
+          fit: "contain",
+          quality: new Quality({ bitrate: targetBitrate }),
+          hardwareAcceleration: "prefer-hardware",
+          keyFrameInterval: 2,
+        },
+        audio: {
+          codec: "aac",
+          quality: new Quality({ bitrate: TARGET_AUDIO_BITRATE }),
+        },
+      });
+    } catch {
+      report(
+        "This browser has no video encoder it can use — converting in software instead…",
+        null,
+      );
+      return await convertInSoftware();
+    }
 
     if (!conversion.isValid) {
       const reasons = conversion.discardedTracks.map((entry) => entry.reason);
@@ -544,7 +583,17 @@ export async function shrinkVideo(
 
     conversion.onProgress = (progress) =>
       report(`Shrinking to ${height}p…`, progress);
-    await conversion.execute();
+    try {
+      await conversion.execute();
+    } catch {
+      // The browser declined its own encoder — an H.264 encoder can be missing
+      // even where WebCodecs exists (some Chromium builds, older Android, or a
+      // machine with no hardware encoder). "Configure" fails at the first
+      // frame, so nothing was written; ffmpeg carries its own encoder and is
+      // slow but needs nothing installed, which is the whole point of it.
+      report("This browser has no video encoder it can use — converting in software instead…", null);
+      return await convertInSoftware();
+    }
 
     const buffer = output.target.buffer;
     if (!buffer) throw new Error("The conversion produced no output.");
