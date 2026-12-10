@@ -99,9 +99,9 @@ Every function the deployment exposes, and every HTTP route, read out of
 `src/convex/`.
 
 <!-- BEGIN GENERATED BACKEND -->
-**97 public functions**, 38
+**98 public functions**, 38
 internal helpers — 33 queries, 47 mutations and
-17 actions across 20 modules in `src/convex/`.
+18 actions across 20 modules in `src/convex/`.
 
 | module | queries | mutations | actions | internal |
 | --- | --- | --- | --- | --- |
@@ -111,7 +111,7 @@ internal helpers — 33 queries, 47 mutations and
 | `calls.ts` | — | — | `token` | — |
 | `chats.ts` | `people`, `myChats`, `unreadTotal`, `thread`, `details` | `ensureClassChat`, `ensureAllClassChats`, `createChat`, `addMembers`, `removeMember`, `rename`, `remove`, `send`, `markRead`, `setPinned`, `removeMessage`, `uploadUrl` | — | — |
 | `classes.ts` | `validateCode`, `myClasses`, `allClasses`, `viewerRole`, `classSheet` | `createClass`, `deleteClass`, `joinClass` | — | `joinOnSignUp` |
-| `drive.ts` | `status`, `files` | — | `authUrl`, `exchange`, `disconnect`, `startUpload`, `finishUpload`, `cancelUpload`, `fileUrl`, `disconnectVault`, `remove`, `browse`, `listSubtree` | `getTokens`, `saveTokens`, `createState`, `consumeState`, `peekState`, `getVaultTokens`, `saveVaultTokens`, `clearVaultTokens`, `viewerManagesClasses`, `forgetTokens`, `clearTokens`, `listFiles`, `recordFile`, `forgetFile`, `createGrant`, `grantFor`, `tokenForGrant`, `removeForOwner` |
+| `drive.ts` | `status`, `files` | — | `authUrl`, `exchange`, `disconnect`, `startUpload`, `finishUpload`, `cancelUpload`, `ensureStudioFolder`, `fileUrl`, `disconnectVault`, `remove`, `browse`, `listSubtree` | `getTokens`, `saveTokens`, `createState`, `consumeState`, `peekState`, `getVaultTokens`, `saveVaultTokens`, `clearVaultTokens`, `viewerManagesClasses`, `forgetTokens`, `clearTokens`, `listFiles`, `recordFile`, `forgetFile`, `createGrant`, `grantFor`, `tokenForGrant`, `removeForOwner` |
 | `fees.ts` | `classFees` | `setFee` | — | `queueFeeReminders` |
 | `gifs.ts` | — | — | `search` | — |
 | `migrations.ts` | — | `studiosBackfill` | — | — |

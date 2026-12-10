@@ -234,6 +234,7 @@ export default function MediaVault() {
   const startDriveUpload = useAction(api.drive.startUpload);
   const finishDriveUpload = useAction(api.drive.finishUpload);
   const cancelDriveUpload = useAction(api.drive.cancelUpload);
+  const ensureStudioFolder = useAction(api.drive.ensureStudioFolder);
   const removeFromDrive = useAction(api.drive.remove);
   const disconnectDrive = useAction(api.drive.disconnect);
   const browseDrive = useAction(api.drive.browse);
@@ -245,6 +246,18 @@ export default function MediaVault() {
   const personalDrive = driveStatus?.configured === true && driveStatus.connected;
   const driveReady =
     driveStatus?.configured === true && (vaultDrive || personalDrive);
+
+  // A studio's Drive folder is made as soon as its vault is opened, not only
+  // with the first upload. Quiet on failure: an upload still creates it.
+  const askedStudioFolder = useRef(false);
+  useEffect(() => {
+    if (askedStudioFolder.current) return;
+    if (!driveReady || !vault.classCode) return;
+    askedStudioFolder.current = true;
+    void ensureStudioFolder({ code: vault.classCode }).catch(() => {
+      // The next upload creates the folder instead.
+    });
+  }, [driveReady, ensureStudioFolder, vault.classCode]);
 
   // Class-shared media: the deployment holds the list, the bytes live in the
   // uploader's Drive, so every member of the class sees the same shelf.
@@ -1213,6 +1226,48 @@ export default function MediaVault() {
       setUploadError(null);
       try {
         const mimeType = "video/youtube";
+
+        // The link is also written into Drive as a small text file, so the
+        // address is not lost if the vault row or this browser's copy goes.
+        // Playback still uses the embedded player.
+        let linkFileId: string | undefined;
+        let linkOwner: "vault" | "uploader" | undefined;
+        if (driveReady) {
+          try {
+            const safeTitle =
+              linkTitle
+                .replace(/[\\/:*?"<>|]/g, " ")
+                .replace(/\s+/g, " ")
+                .trim()
+                .slice(0, 80) || "YouTube link";
+            const backup = new File(
+              [`${linkTitle}\n${link}\n`],
+              `${safeTitle} (YouTube link).txt`,
+              { type: "text/plain" },
+            );
+            const storedLink = await uploadFileToDrive(
+              backup,
+              backup.name,
+              {
+                startUpload: startDriveUpload,
+                finishUpload: finishDriveUpload,
+                cancelUpload: cancelDriveUpload,
+              },
+              classUpload ? vault.classCode : null,
+            );
+            linkFileId = storedLink.fileId;
+            linkOwner = storedLink.target;
+          } catch (error) {
+            console.error("Saving the YouTube link to Drive failed:", error);
+            toast.warning(
+              `The video is added, but the link could not be copied to Drive (${
+                error instanceof Error ? error.message : "unknown error"
+              }).`,
+              { duration: 12000 },
+            );
+          }
+        }
+
         const shared = vault.classCode
           ? await addSharedMedia({
               code: vault.classCode,
@@ -1221,6 +1276,9 @@ export default function MediaVault() {
               mimeType,
               youtubeId: videoId,
               date: today(),
+              ...(linkFileId
+                ? { driveFileId: linkFileId, owner: linkOwner ?? "uploader" }
+                : {}),
             })
           : null;
 
@@ -1240,6 +1298,7 @@ export default function MediaVault() {
             storage: "youtube",
             mimeType,
             youtubeId: videoId,
+            ...(linkFileId ? { driveFileId: linkFileId } : {}),
           });
           if (shared && !shared.ok) {
             toast.error(
@@ -2275,8 +2334,9 @@ export default function MediaVault() {
                 autoComplete="off"
               />
               <p className="text-xs text-muted-foreground">
-                A YouTube link is played inside NatyaVault — nothing is
-                downloaded. A link that points straight at a video file is
+                A YouTube link is played inside NatyaVault — the video is not
+                downloaded, but the link itself is saved in Drive too, so it is
+                not lost. A link that points straight at a video file is
                 downloaded and saved as a QuickTime{" "}
                 <span className="font-medium">.mov</span>.
               </p>

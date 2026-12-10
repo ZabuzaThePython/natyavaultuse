@@ -923,6 +923,64 @@ export const cancelUpload = action({
   },
 });
 
+/**
+ * Make the class's studio folder in the class Drive, now.
+ *
+ * The folder used to appear only with the first upload, so a studio that had
+ * not uploaded yet showed its `nv…` name on the studio page while Drive had no
+ * such folder. Opening the vault asks for it straight away.
+ */
+export const ensureStudioFolder = action({
+  args: { code: v.string() },
+  handler: async (
+    ctx,
+    { code },
+  ): Promise<{ ok: boolean; folderId: string | null; error: string | null }> => {
+    const userId = await getAuthUserId(ctx);
+    if (userId === null) {
+      return { ok: false, folderId: null, error: "Sign in first." };
+    }
+    // Only someone in the class may ask for its folder.
+    const member = await ctx.runQuery(internal.vault.memberFor, {
+      userId,
+      code,
+    });
+    if (!member) {
+      return { ok: false, folderId: null, error: "You're not in this class." };
+    }
+
+    const studio = await ctx.runQuery(internal.studios.folderForClass, { code });
+    if (studio === null) {
+      return {
+        ok: false,
+        folderId: null,
+        error: "This class has no studio, so it has no folder of its own.",
+      };
+    }
+    if (studio.folderId) {
+      return { ok: true, folderId: studio.folderId, error: null };
+    }
+
+    let accessToken: string;
+    try {
+      accessToken = await vaultAccessToken(ctx);
+    } catch {
+      return {
+        ok: false,
+        folderId: null,
+        error: "The class Drive is not connected.",
+      };
+    }
+
+    const folderId = await ensureFolder(accessToken, studio.folderName);
+    await ctx.runMutation(internal.studios.setFolderId, {
+      studioId: studio.studioId,
+      folderId,
+    });
+    return { ok: true, folderId, error: null };
+  },
+});
+
 function mediaUrl(fileId: string, accessToken: string): string {
   // A media element can only authenticate by URL, but Google rejects the
   // `access_token` query parameter on Drive downloads (403) while accepting the

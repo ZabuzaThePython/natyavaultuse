@@ -104,7 +104,12 @@ export const classMedia = query({
 
 /**
  * Add an upload to the class vault — either after its bytes reached Google
- * Drive, or as a pasted YouTube link (no bytes at all).
+ * Drive, or as a pasted YouTube link.
+ *
+ * A YouTube row may also carry a Drive file: a few hundred bytes of text that
+ * hold the link itself, written into the studio's folder so the address is not
+ * lost when the row or this browser's copy goes. Playback still uses the video
+ * id, which is why both ids are allowed together here.
  */
 export const addShared = mutation({
   args: {
@@ -135,27 +140,23 @@ export const addShared = mutation({
     const fileId = (driveFileId ?? "").trim();
     const videoId = (youtubeId ?? "").trim();
 
-    // A row is either a Drive file or a YouTube link: with neither there is
-    // nothing to play, and with both it is not clear which one to show.
+    // With neither there is nothing to play.
     if (!fileId && !videoId) {
       return { ok: false, error: "That upload has no file." };
     }
-    if (fileId && videoId) {
-      return { ok: false, error: "That upload has two sources; give it one." };
-    }
 
     // The same file or link added twice (a double submit, another tab) is one
-    // shelf item, not two. A Drive file id is unique across the deployment; a
-    // video id only repeats within the same class.
-    const existing = fileId
-      ? await ctx.db
-          .query("vaultMedia")
-          .withIndex("by_drive_file", (q) => q.eq("driveFileId", fileId))
-          .first()
-      : ((await ctx.db
+    // shelf item, not two. A link is matched by its video id, because each add
+    // writes a new link file; a Drive upload is matched by its file id.
+    const existing = videoId
+      ? ((await ctx.db
           .query("vaultMedia")
           .withIndex("by_code", (q) => q.eq("code", row.code))
-          .collect()) || []).find((item) => item.youtubeId === videoId) ?? null;
+          .collect()) || []).find((item) => item.youtubeId === videoId) ?? null
+      : await ctx.db
+          .query("vaultMedia")
+          .withIndex("by_drive_file", (q) => q.eq("driveFileId", fileId))
+          .first();
     if (existing !== null) return { ok: true, error: null };
 
     const cleanTitle = title.trim().replace(/\s+/g, " ").slice(0, MAX_TITLE);
@@ -167,9 +168,8 @@ export const addShared = mutation({
       kind,
       title: cleanTitle,
       mimeType: mimeType.trim() || `${kind}/*`,
-      ...(fileId
-        ? { driveFileId: fileId, owner: owner ?? "uploader" }
-        : { youtubeId: videoId }),
+      ...(fileId ? { driveFileId: fileId, owner: owner ?? "uploader" } : {}),
+      ...(videoId ? { youtubeId: videoId } : {}),
       uploaderId: userId,
       uploaderName: me?.name ?? me?.email ?? "dancer",
       date: cleanDate(date),
