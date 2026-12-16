@@ -12,6 +12,7 @@
 export type PlaybackProblemKind =
   | "quota"
   | "permission"
+  | "reconnect"
   | "missing"
   | "expired"
   | "busy"
@@ -30,6 +31,12 @@ const QUOTA_MESSAGE =
 
 const PERMISSION_MESSAGE =
   "Google Drive would not hand this file over. The connection may have expired, or the file was moved or its sharing changed — reconnect Google Drive, or check it is still in the account's Drive.";
+
+const RECONNECT_MESSAGE =
+  "The Google Drive account that holds this clip is not connected to NatyaVault any more, so Google Drive will not hand the file over. That account needs to open the Media Vault and connect Google Drive again — clips play straight away after that. Nothing is wrong with the clip itself.";
+
+const RECONNECT_READ_MESSAGE =
+  "The Google Drive account that holds this clip is not connected any more. Shrinking has to read the whole file from that Drive, so connect Google Drive again on that account, then try again. Nothing is wrong with the clip itself.";
 
 const MISSING_MESSAGE =
   "This file is no longer in Google Drive — it was moved, renamed or deleted.";
@@ -79,6 +86,12 @@ export async function explainPlaybackFailure(
     // No body to read: the status still tells us enough.
   }
 
+  // The account that holds the file has lost its Google Drive connection:
+  // no download limit or permission change is behind this, only that account
+  // has to connect again.
+  if (/no longer connected/i.test(body)) {
+    return { kind: "reconnect", message: RECONNECT_MESSAGE };
+  }
   if (response.status === 403 && /quota/i.test(body)) {
     return { kind: "quota", message: QUOTA_MESSAGE };
   }
@@ -111,6 +124,9 @@ export async function explainPlaybackFailure(
  * download limit matters just as much — and the raw message says none of that.
  */
 export function explainRefusedRead(message: string): string | null {
+  if (/no longer connected/i.test(message)) {
+    return RECONNECT_READ_MESSAGE;
+  }
   if (/quota/i.test(message)) {
     return "Google Drive is refusing to serve this file: the download limit for it has been used up. Shrinking has to read the whole file, so it cannot run until Drive allows the download again — usually within about a day. A copy of the file in Drive starts with a fresh limit.";
   }

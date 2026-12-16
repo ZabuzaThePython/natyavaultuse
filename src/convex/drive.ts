@@ -670,11 +670,22 @@ async function driveToken(
       grant_type: "refresh_token",
     }).toString(),
   });
-  const json = (await response.json()) as {
+  const json = (await response.json().catch(() => ({}))) as {
     access_token?: string;
     expires_in?: number;
+    error?: string;
+    error_description?: string;
   };
   if (!response.ok || !json.access_token) {
+    // Keep Google's own reason in the deployment log: a revoked or expired
+    // grant (invalid_grant) is cleared here, and the log is the only place
+    // that says why the connection went away.
+    console.error(
+      "Google refused to refresh a Drive connection:",
+      response.status,
+      json.error ?? "",
+      json.error_description ?? "",
+    );
     await run.runMutation(store.clear, store.clearArgs);
     throw new Error(store.reconnect);
   }

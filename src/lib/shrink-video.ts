@@ -253,6 +253,13 @@ function driveReason(body: string): string {
 /** What a refused Drive read means, and what clears it. */
 function downloadRefused(name: string, status: number, body: string): Error {
   const detail = driveReason(body);
+  // The account that holds the clip has lost its Drive connection — the clip
+  // is fine, so say that instead of a generic refusal.
+  if (/no longer connected/i.test(body)) {
+    return new Error(
+      `The Google Drive account that holds “${name}” is not connected any more, so Google Drive will not send the file. Connect Google Drive again on that account, then try again.`,
+    );
+  }
   if (/quota/i.test(body)) {
     return new Error(
       `Google Drive has used up the download limit for “${name}”, so it will not send the file at the moment. That clears within about a day — or make a copy of the clip in Drive, which starts with a fresh limit, and add that.`,

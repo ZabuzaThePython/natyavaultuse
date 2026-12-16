@@ -361,13 +361,15 @@ function VideoFrame({
             <p className="text-sm font-medium">
               {storageProblem.kind === "quota"
                 ? "Google Drive is not serving this file at the moment"
-                : storageProblem.kind === "missing"
-                  ? "This clip is no longer in Google Drive"
-                  : storageProblem.kind === "expired"
-                    ? "This play link has expired"
-                    : storageProblem.kind === "permission"
-                      ? "Google Drive would not hand this clip over"
-                      : "This clip could not be loaded"}
+                : storageProblem.kind === "reconnect"
+                  ? "Google Drive needs reconnecting"
+                  : storageProblem.kind === "missing"
+                    ? "This clip is no longer in Google Drive"
+                    : storageProblem.kind === "expired"
+                      ? "This play link has expired"
+                      : storageProblem.kind === "permission"
+                        ? "Google Drive would not hand this clip over"
+                        : "This clip could not be loaded"}
             </p>
             <p className="max-w-sm text-xs text-muted-foreground">
               {storageProblem.message}

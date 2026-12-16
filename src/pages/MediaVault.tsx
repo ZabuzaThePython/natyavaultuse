@@ -1914,7 +1914,7 @@ export default function MediaVault() {
                 variant="ghost"
                 size="sm"
                 className="shrink-0"
-                title="Only needed to import folders from your own Drive"
+                title="Connect again if clips say your Drive needs reconnecting, or to import folders from your own Drive"
                 onClick={() => void handleConnectDrive()}
               >
                 <LinkIcon className="size-4" />

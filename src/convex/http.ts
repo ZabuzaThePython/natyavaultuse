@@ -87,6 +87,25 @@ http.route({
  */
 const GOOGLE_MEDIA_PREFIX = "https://www.googleapis.com/drive/v3/files/";
 
+/**
+ * A plain refusal the app can read.
+ *
+ * Every answer from this relay must carry the CORS header, errors included:
+ * the player follows a failed load with a small fetch to learn why, and a
+ * refusal without the header fails as "could not be reached" — hiding the
+ * real reason (an expired link, a disconnected Drive) behind a vague
+ * connection message.
+ */
+function mediaRefusal(status: number, detail: string): Response {
+  return new Response(detail, {
+    status,
+    headers: {
+      "Access-Control-Allow-Origin": "*",
+      "content-type": "text/plain; charset=utf-8",
+    },
+  });
+}
+
 async function relayDriveMedia(ctx: ActionCtx, request: Request) {
   const params = new URL(request.url).searchParams;
   let fileId = params.get("fileId");
@@ -101,7 +120,7 @@ async function relayDriveMedia(ctx: ActionCtx, request: Request) {
       token: grant,
     });
     if (resolved === null) {
-      return new Response("This media link has expired", { status: 410 });
+      return mediaRefusal(410, "This media link has expired");
     }
     fileId = resolved.fileId;
     try {
@@ -110,23 +129,33 @@ async function relayDriveMedia(ctx: ActionCtx, request: Request) {
       });
       accessToken = minted.accessToken;
     } catch {
-      return new Response("The Drive for this file is not connected", {
-        status: 503,
-      });
+      // The account that holds the file is not connected any more (its Google
+      // grant expired or was removed). The file is fine; that account has to
+      // connect again. "no longer connected" is the phrase the player looks
+      // for (see explainPlaybackFailure in src/lib/media-error.ts).
+      return mediaRefusal(
+        403,
+        "The Google Drive account that holds this file is no longer connected.",
+      );
     }
   }
 
   if (!fileId || !accessToken) {
-    return new Response("Missing fileId or access token", { status: 400 });
+    return mediaRefusal(400, "Missing fileId or access token");
   }
   const headers = new Headers({ Authorization: `Bearer ${accessToken}` });
   const range = request.headers.get("Range");
   if (range) headers.set("Range", range);
 
-  const upstream = await fetch(
-    `${GOOGLE_MEDIA_PREFIX}${encodeURIComponent(fileId)}?alt=media`,
-    { headers },
-  );
+  let upstream: Response;
+  try {
+    upstream = await fetch(
+      `${GOOGLE_MEDIA_PREFIX}${encodeURIComponent(fileId)}?alt=media`,
+      { headers },
+    );
+  } catch {
+    return mediaRefusal(502, "Google Drive did not answer");
+  }
   const passthrough = new Headers({ "Access-Control-Allow-Origin": "*" });
   for (const name of [
     "content-type",
@@ -146,19 +175,7 @@ async function relayDriveMedia(ctx: ActionCtx, request: Request) {
     // The difference between a used-up download limit and a permission problem
     // is the whole answer, so it is passed through.
     const detail = (await upstream.text().catch(() => "")).slice(0, 600);
-    // Copied name by name rather than spread: `Headers` is only iterable with
-    // `DOM.Iterable`, which the Convex function tsconfig does not include.
-    const errorHeaders: Record<string, string> = {
-      "Access-Control-Allow-Origin": "*",
-      "content-type": "text/plain; charset=utf-8",
-    };
-    passthrough.forEach((value, name) => {
-      if (name !== "content-type") errorHeaders[name] = value;
-    });
-    return new Response(detail || `Drive answered ${upstream.status}`, {
-      status: upstream.status,
-      headers: errorHeaders,
-    });
+    return mediaRefusal(upstream.status, detail || `Drive answered ${upstream.status}`);
   }
   return new Response(upstream.body, {
     status: upstream.status,
